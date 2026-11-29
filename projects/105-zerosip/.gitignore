@@ -1,0 +1,7 @@
+engine/target/
+engine/.venv/
+engine/sip-node/node_modules/
+engine/sip-node/*.node
+web/node_modules/
+web/.next/
+.env

@@ -8,7 +8,7 @@
 ## 📈 Overall Progress
 
 - **Completed:** 7
-- **In Progress:** 1
+- **In Progress:** 2
 - **Planned:** 94
 
 | Status Legend | Meaning |
@@ -78,6 +78,7 @@
 | **102** | `102-screen-recording-studio` | **CapFlow — Sovereign Screen & Cam Studio** | Developers, Creators & Async Teams | Rust (Axum 0.8), Tokio, SQLite, HTML5 Canvas | `✅ DONE` | [`projects/102-screen-recording-studio`](projects/102-screen-recording-studio/) |
 | **103** | `103-vaultengine` | **VaultEngine — Sovereign Database PITR & Continuous S3 Archiver** | Database Administrators & Backend Engineers | Rust (CLI/Daemon), Next.js 16 (SEO Web App) | `✅ DONE` | [`projects/103-vaultengine`](projects/103-vaultengine/) |
 | **104** | `104-shield` | **Shield — In-Memory Secret Isolation for AI Agents** | Developers, Security Teams & AI Engineers | Rust (Argon2id + AES-256-GCM Vault), Next.js 16 (Showcase & Docs) | `🔄 IN_PROGRESS` | [`projects/104-shield`](projects/104-shield/) |
+| **105** | `105-zerosip` | **ZeroSIP — Pure-Rust SIP, RTP & Scalable Media Engine** | VoIP Engineers, Voice AI & Telecom Developers | Rust (`tokio`, `rustls`), PyO3, napi-rs, C FFI / Go | `🔄 IN_PROGRESS` | [`projects/105-zerosip`](projects/105-zerosip/) |
 
 ---
 

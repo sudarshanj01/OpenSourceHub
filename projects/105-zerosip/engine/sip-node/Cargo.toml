@@ -1,0 +1,18 @@
+[package]
+name = "sip-node"
+version = "0.1.0"
+edition = "2021"
+description = "Node.js bindings for sip-core via napi-rs"
+
+[lib]
+name = "sip_node"
+crate-type = ["cdylib"]
+
+[dependencies]
+sip-core = { package = "sip-core-2026", path = "../sip-core" }
+napi = { version = "2.16", features = ["async", "napi4"] }
+napi-derive = "2.16"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "time", "sync"] }
+
+[build-dependencies]
+napi-build = "2.1"

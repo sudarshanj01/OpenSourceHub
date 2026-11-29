@@ -1,0 +1,1294 @@
+// ---------------------------------------------------------------------------
+// agent/ua.rs — User Agent implementation
+// ---------------------------------------------------------------------------
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::sync::{mpsc, Mutex};
+
+use crate::dialog::{Dialog, DialogId};
+use crate::agent::auth;
+
+use crate::error::ParseError;
+use crate::parser;
+use crate::rtp::session::RtpSession;
+use crate::sdp::parser::parse_sdp;
+use crate::transaction::manager::{TransactionManager, TransactionManagerEvent};
+use crate::transaction::TransactionKey;
+use crate::transport::UdpTransport;
+use crate::types::*;
+
+/// High-level events emitted by the UserAgent to applications/bindings.
+#[derive(Debug)]
+pub enum UserAgentEvent {
+    IncomingCall {
+        call_id: String,
+        from: String,
+        to: String,
+        sdp: Option<Vec<u8>>,
+    },
+    CallRinging {
+        call_id: String,
+    },
+    CallAnswered {
+        call_id: String,
+    },
+    CallHungUp {
+        call_id: String,
+    },
+    CallFailed {
+        call_id: String,
+        code: u16,
+        reason: String,
+    },
+    /// Outgoing registration succeeded
+    Registered {
+        aor: String,
+    },
+    /// Outgoing registration failed
+    RegistrationFailed {
+        aor: String,
+        code: u16,
+        reason: String,
+    },
+    /// Incoming RTP audio frame for an active call
+    AudioFrame {
+        call_id: String,
+        payload_type: u8,
+        sequence_number: u16,
+        timestamp: u32,
+        payload: Vec<u8>,
+    },
+}
+
+/// Active RTP media state bound to a call.
+#[derive(Clone)]
+pub struct CallMedia {
+    pub rtp_session: Arc<RtpSession>,
+    pub remote_rtp_addr: Option<SocketAddr>,
+    pub payload_type: u8,
+}
+
+#[derive(Debug, Clone)]
+pub struct RegistrationContext {
+    pub registrar: String,
+    pub aor: String,
+    pub username: String,
+    pub password: String,
+    pub expiry: u32,
+    pub attempts: u32,
+    pub last_request: SipRequest,
+}
+
+use crate::transport::dns::DnsResolver;
+
+/// High-level User Agent engine for making and receiving SIP calls.
+pub struct UserAgent {
+    pub local_addr: SocketAddr,
+    transaction_manager: Arc<TransactionManager>,
+    dns_resolver: Arc<DnsResolver>,
+    dialogs: Arc<Mutex<HashMap<DialogId, Dialog>>>,
+    call_dialogs: Arc<Mutex<HashMap<String, DialogId>>>,
+    media_sessions: Arc<Mutex<HashMap<String, CallMedia>>>,
+    call_credentials: Arc<Mutex<HashMap<String, (String, String, u32)>>>,
+    pending_invites: Arc<Mutex<HashMap<TransactionKey, (SipRequest, SocketAddr)>>>,
+    incoming_invites: Arc<Mutex<HashMap<String, (TransactionKey, SipRequest)>>>,
+    registrations: Arc<Mutex<HashMap<String, RegistrationContext>>>,
+    ua_event_tx: mpsc::Sender<UserAgentEvent>,
+}
+
+impl UserAgent {
+    /// Initialize a new UserAgent bound to the specified local network address.
+    pub async fn new(bind_addr: &str) -> Result<(Arc<Self>, mpsc::Receiver<UserAgentEvent>), std::io::Error> {
+        let (transport, mut udp_rx) = UdpTransport::bind(bind_addr).await?;
+        let local_addr = transport.local_addr();
+        let transport_arc = Arc::new(transport);
+
+        let (unified_tx, unified_rx) = mpsc::channel(256);
+        
+        // Forward UDP messages to unified channel
+        let udp_tx = unified_tx.clone();
+        tokio::spawn(async move {
+            while let Some(msg) = udp_rx.recv().await {
+                let _ = udp_tx.send(msg).await;
+            }
+        });
+
+        // Initialize TLS transport (if possible)
+        let (tls_tx, mut tls_rx) = mpsc::channel(256);
+        let tls_transport = match crate::transport::tls::TlsTransport::new(tls_tx) {
+            Ok(tls) => {
+                let tls_unified_tx = unified_tx.clone();
+                tokio::spawn(async move {
+                    while let Some(msg) = tls_rx.recv().await {
+                        let _ = tls_unified_tx.send(msg).await;
+                    }
+                });
+                Some(Arc::new(tls))
+            }
+            Err(e) => {
+                eprintln!("Failed to initialize TLS transport: {}", e);
+                None
+            }
+        };
+
+        let (transaction_manager, mut tm_events) =
+            TransactionManager::new(transport_arc, tls_transport, unified_rx).await;
+
+        let dialogs = Arc::new(Mutex::new(HashMap::new()));
+        let call_dialogs = Arc::new(Mutex::new(HashMap::new()));
+        let media_sessions = Arc::new(Mutex::new(HashMap::new()));
+        let call_credentials = Arc::new(Mutex::new(HashMap::new()));
+        let pending_invites = Arc::new(Mutex::new(HashMap::new()));
+        let incoming_invites = Arc::new(Mutex::new(HashMap::new()));
+        let registrations = Arc::new(Mutex::new(HashMap::new()));
+
+        let (ua_event_tx, ua_event_rx) = mpsc::channel(256);
+
+        let dns_resolver = Arc::new(DnsResolver::new());
+
+        let ua = Arc::new(UserAgent {
+            local_addr,
+            transaction_manager,
+            dns_resolver,
+            dialogs: Arc::clone(&dialogs),
+            call_dialogs: Arc::clone(&call_dialogs),
+            media_sessions: Arc::clone(&media_sessions),
+            call_credentials: Arc::clone(&call_credentials),
+            pending_invites: Arc::clone(&pending_invites),
+            incoming_invites: Arc::clone(&incoming_invites),
+            registrations: Arc::clone(&registrations),
+            ua_event_tx: ua_event_tx.clone(),
+        });
+
+        // Spawn background task processing transaction manager events
+        let ua_clone = Arc::clone(&ua);
+        tokio::spawn(async move {
+            while let Some(event) = tm_events.recv().await {
+                ua_clone.handle_tm_event(event, &ua_event_tx).await;
+            }
+        });
+
+        Ok((ua, ua_event_rx))
+    }
+
+    /// Place an outgoing call with optional SIP Digest credentials (used on 401/407 challenges).
+    pub async fn make_call_with_auth(
+        &self,
+        target_uri_str: &str,
+        local_sdp: Option<Vec<u8>>,
+        username: Option<&str>,
+        password: Option<&str>,
+    ) -> Result<TransactionKey, ParseError> {
+        let key = self.make_call(target_uri_str, local_sdp).await?;
+        if let (Some(u), Some(p)) = (username, password) {
+            if let Some((req, _)) = self.pending_invites.lock().await.get(&key) {
+                if let Some(cid) = req.call_id() {
+                    self.call_credentials
+                        .lock()
+                        .await
+                        .insert(cid.to_string(), (u.to_string(), p.to_string(), 0));
+                }
+            }
+        }
+        Ok(key)
+    }
+
+    /// Place an outgoing call to the specified target SIP URI.
+    pub async fn make_call(
+        &self,
+        target_uri_str: &str,
+        local_sdp: Option<Vec<u8>>,
+    ) -> Result<TransactionKey, ParseError> {
+        let target_uri = parser::uri::sip_uri(target_uri_str.as_bytes())
+            .map_err(|_| ParseError::MalformedMessage("Invalid target SIP URI".into()))?
+            .1;
+
+        let host = target_uri.host.clone();
+        
+        let dest_addrs = self.dns_resolver.resolve_sip_target(
+            &host,
+            target_uri.port,
+            target_uri.scheme.clone(),
+            None,
+        ).await.map_err(|e| ParseError::MalformedMessage(e))?;
+
+        let dest_addr = dest_addrs.into_iter().next()
+            .ok_or_else(|| ParseError::MalformedMessage(format!("No resolved addresses for {}", host)))?;
+
+        let call_id = format!("call-{}", rand_id());
+        let local_tag = format!("tag-{}", rand_id());
+
+        // Bind an RTP session automatically when caller doesn't supply a custom SDP
+        let body = match local_sdp {
+            Some(sdp) if !sdp.is_empty() => sdp,
+            _ => {
+                let media = self.allocate_media_session(&call_id, None, 0).await?;
+                build_sdp(&self.local_addr.ip().to_string(), media.rtp_session.local_addr.port(), "sendrecv")
+            }
+        };
+
+        let branch_id = format!("z9hG4bK-{}", rand_id());
+        let mut headers = vec![
+            Header::Via(ViaHeader {
+                protocol: "SIP/2.0".to_string(),
+                transport: Transport::Udp,
+                host: self.local_addr.ip().to_string(),
+                port: Some(self.local_addr.port()),
+                branch: Some(branch_id.clone()),
+                parameters: vec![("branch".to_string(), Some(branch_id)), ("rport".to_string(), None)],
+            }),
+            Header::From(NameAddr {
+                display_name: None,
+                uri: SipUri {
+                    scheme: Scheme::Sip,
+                    user: Some("agent".to_string()),
+                    password: None,
+                    host: self.local_addr.ip().to_string(),
+                    port: Some(self.local_addr.port()),
+                    parameters: vec![],
+                    headers: vec![],
+                },
+                tag: Some(local_tag.clone()),
+                parameters: vec![("tag".to_string(), Some(local_tag.clone()))],
+            }),
+            Header::To(NameAddr {
+                display_name: None,
+                uri: target_uri.clone(),
+                tag: None,
+                parameters: vec![],
+            }),
+            Header::CallId(call_id.clone()),
+            Header::CSeq(CSeqHeader {
+                sequence: 1,
+                method: Method::Invite,
+            }),
+            Header::Contact(ContactValue::Addresses(vec![NameAddr {
+                display_name: None,
+                uri: SipUri {
+                    scheme: Scheme::Sip,
+                    user: Some("agent".to_string()),
+                    password: None,
+                    host: self.local_addr.ip().to_string(),
+                    port: Some(self.local_addr.port()),
+                    parameters: vec![],
+                    headers: vec![],
+                },
+                tag: None,
+                parameters: vec![],
+            }])),
+            Header::MaxForwards(70),
+        ];
+
+        if !body.is_empty() {
+            headers.push(Header::ContentType("application/sdp".to_string()));
+            headers.push(Header::ContentLength(body.len() as u32));
+        }
+
+        let request = SipRequest {
+            method: Method::Invite,
+            uri: target_uri,
+            version: SipVersion::two_dot_zero(),
+            headers,
+            body,
+        };
+
+        let key = self
+            .transaction_manager
+            .send_request(request.clone(), dest_addr)
+            .await
+            .map_err(|e| ParseError::MalformedMessage(e.to_string()))?;
+
+        self.pending_invites
+            .lock()
+            .await
+            .insert(key.clone(), (request, dest_addr));
+
+        Ok(key)
+    }
+
+    /// Hang up an active call by Call-ID.
+    pub async fn hangup_by_call_id(&self, call_id: &str) -> Result<(), ParseError> {
+        let dialog_id = self.call_dialogs.lock().await.get(call_id).cloned();
+        if let Some(id) = dialog_id {
+            self.hangup(&id).await?;
+        }
+        self.media_sessions.lock().await.remove(call_id);
+        Ok(())
+    }
+
+    /// Abort an outgoing call that has not been answered yet by sending CANCEL (RFC 3261 §9).
+    pub async fn cancel(&self, call_id: &str) -> Result<(), ParseError> {
+        let found = {
+            let pending = self.pending_invites.lock().await;
+            pending
+                .iter()
+                .find(|(_, (req, _))| req.call_id() == Some(call_id))
+                .map(|(k, (req, dest))| (k.clone(), req.clone(), *dest))
+        };
+
+        if let Some((_key, orig_req, dest_addr)) = found {
+            let mut cancel_headers = Vec::new();
+            for h in &orig_req.headers {
+                match h {
+                    Header::Via(_)
+                    | Header::From(_)
+                    | Header::To(_)
+                    | Header::CallId(_)
+                    | Header::MaxForwards(_) => cancel_headers.push(h.clone()),
+                    Header::CSeq(c) => cancel_headers.push(Header::CSeq(CSeqHeader {
+                        sequence: c.sequence,
+                        method: Method::Cancel,
+                    })),
+                    _ => {}
+                }
+            }
+            cancel_headers.push(Header::ContentLength(0));
+
+            let cancel_req = SipRequest {
+                method: Method::Cancel,
+                uri: orig_req.uri.clone(),
+                version: SipVersion::two_dot_zero(),
+                headers: cancel_headers,
+                body: vec![],
+            };
+
+            let _ = self.transaction_manager.send_request(cancel_req, dest_addr).await;
+            self.media_sessions.lock().await.remove(call_id);
+        }
+        Ok(())
+    }
+
+    /// Hang up an active call by sending BYE.
+    pub async fn hangup(&self, dialog_id: &DialogId) -> Result<(), ParseError> {
+        let mut map = self.dialogs.lock().await;
+        if let Some(dialog) = map.get_mut(dialog_id) {
+            let bye_req = dialog.create_bye();
+            let host = dialog.remote_target.host.clone();
+            let dest_addrs = self
+                .dns_resolver
+                .resolve_sip_target(&host, dialog.remote_target.port, dialog.remote_target.scheme.clone(), None)
+                .await
+                .map_err(ParseError::MalformedMessage)?;
+
+            let dest_addr = dest_addrs
+                .into_iter()
+                .next()
+                .ok_or_else(|| ParseError::MalformedMessage(format!("No resolved addresses for {}", host)))?;
+
+            let _ = self.transaction_manager.send_request(bye_req, dest_addr).await;
+            dialog.state = crate::dialog::DialogState::Terminated;
+        }
+        self.media_sessions.lock().await.remove(&dialog_id.call_id);
+        Ok(())
+    }
+
+    /// Send an encoded audio frame (e.g. PCMU/PCMA) to the remote peer for an active call.
+    pub async fn send_audio_frame(
+        &self,
+        call_id: &str,
+        payload: Vec<u8>,
+        samples_count: u32,
+    ) -> Result<(), ParseError> {
+        let media = self
+            .media_sessions
+            .lock()
+            .await
+            .get(call_id)
+            .cloned()
+            .ok_or_else(|| ParseError::MalformedMessage(format!("No media session for call {}", call_id)))?;
+
+        let dest = media
+            .remote_rtp_addr
+            .ok_or_else(|| ParseError::MalformedMessage(format!("Remote RTP address not negotiated yet for {}", call_id)))?;
+
+        media.rtp_session.send_audio_frame(payload, samples_count, dest).await
+    }
+
+    /// Resample 16-bit signed PCM from `sample_rate` (e.g. 16000/24000 Hz) to 8000 Hz,
+    /// encode using the call's negotiated codec (PCMU/PCMA), and transmit over RTP.
+    pub async fn send_pcm_audio(
+        &self,
+        call_id: &str,
+        pcm16: &[i16],
+        sample_rate: u32,
+    ) -> Result<(), ParseError> {
+        let media = self
+            .media_sessions
+            .lock()
+            .await
+            .get(call_id)
+            .cloned()
+            .ok_or_else(|| ParseError::MalformedMessage(format!("No media session for call {}", call_id)))?;
+
+        let dest = media
+            .remote_rtp_addr
+            .ok_or_else(|| ParseError::MalformedMessage(format!("Remote RTP address not negotiated yet for {}", call_id)))?;
+
+        let pcm_8k = crate::rtp::codec::resample_pcm16(pcm16, sample_rate, 8000);
+        let samples_count = pcm_8k.len() as u32;
+        let payload = if media.payload_type == 8 {
+            crate::rtp::codec::encode_pcma_buffer(&pcm_8k)
+        } else {
+            crate::rtp::codec::encode_pcmu_buffer(&pcm_8k)
+        };
+
+        media.rtp_session.send_audio_frame(payload, samples_count, dest).await
+    }
+
+    /// Send an RFC 4733 DTMF digit to the remote peer for an active call.
+    pub async fn send_dtmf(
+        &self,
+        call_id: &str,
+        digit: char,
+        duration_ms: u32,
+    ) -> Result<(), ParseError> {
+        let media = self
+            .media_sessions
+            .lock()
+            .await
+            .get(call_id)
+            .cloned()
+            .ok_or_else(|| ParseError::MalformedMessage(format!("No media session for call {}", call_id)))?;
+
+        let dest = media
+            .remote_rtp_addr
+            .ok_or_else(|| ParseError::MalformedMessage(format!("Remote RTP address not negotiated yet for {}", call_id)))?;
+
+        media.rtp_session.send_dtmf(digit, duration_ms, dest).await
+    }
+
+    /// Return the local RTP socket address bound for a call, if any.
+    pub async fn local_rtp_addr(&self, call_id: &str) -> Option<SocketAddr> {
+        self.media_sessions.lock().await.get(call_id).map(|m| m.rtp_session.local_addr)
+    }
+
+    /// Return the negotiated remote RTP socket address for a call, if known.
+    pub async fn remote_rtp_addr(&self, call_id: &str) -> Option<SocketAddr> {
+        self.media_sessions.lock().await.get(call_id).and_then(|m| m.remote_rtp_addr)
+    }
+
+    /// Bind an RTP session for `call_id` and forward incoming RTP packets as `UserAgentEvent::AudioFrame`.
+    async fn allocate_media_session(
+        &self,
+        call_id: &str,
+        remote_rtp_addr: Option<SocketAddr>,
+        payload_type: u8,
+    ) -> Result<CallMedia, ParseError> {
+        let bind_ip = self.local_addr.ip().to_string();
+        let (rtp_session, mut rtp_rx) = RtpSession::bind(&format!("{}:0", bind_ip), payload_type)
+            .await
+            .map_err(|e| ParseError::MalformedMessage(format!("Failed to bind RTP socket: {}", e)))?;
+
+        let call_id_owned = call_id.to_string();
+        let event_tx = self.ua_event_tx.clone();
+        tokio::spawn(async move {
+            while let Some(pkt) = rtp_rx.recv().await {
+                let _ = event_tx
+                    .send(UserAgentEvent::AudioFrame {
+                        call_id: call_id_owned.clone(),
+                        payload_type: pkt.payload_type,
+                        sequence_number: pkt.sequence_number,
+                        timestamp: pkt.timestamp,
+                        payload: pkt.payload,
+                    })
+                    .await;
+            }
+        });
+
+        let media = CallMedia {
+            rtp_session,
+            remote_rtp_addr,
+            payload_type,
+        };
+        self.media_sessions.lock().await.insert(call_id.to_string(), media.clone());
+        Ok(media)
+    }
+
+    /// Put an active call on hold by sending a re-INVITE with a=sendonly.
+    pub async fn hold(&self, dialog_id: &DialogId) -> Result<(), ParseError> {
+        self.reinvite(dialog_id, "a=sendonly").await
+    }
+
+    /// Resume a held call by sending a re-INVITE with a=sendrecv.
+    pub async fn resume(&self, dialog_id: &DialogId) -> Result<(), ParseError> {
+        self.reinvite(dialog_id, "a=sendrecv").await
+    }
+
+    /// Internal helper to send a re-INVITE in a dialog.
+    async fn reinvite(&self, dialog_id: &DialogId, sdp_attribute: &str) -> Result<(), ParseError> {
+        let rtp_port = self
+            .media_sessions
+            .lock()
+            .await
+            .get(&dialog_id.call_id)
+            .map(|m| m.rtp_session.local_addr.port())
+            .unwrap_or(8000);
+        let direction = sdp_attribute.strip_prefix("a=").unwrap_or(sdp_attribute);
+        let sdp = build_sdp(&self.local_addr.ip().to_string(), rtp_port, direction);
+
+        let mut map = self.dialogs.lock().await;
+        if let Some(dialog) = map.get_mut(dialog_id) {
+            let reinvite_req = dialog.create_reinvite(Some(sdp));
+            let host = dialog.remote_target.host.clone();
+            
+            // Re-resolve target for the re-INVITE
+            let dest_addrs = self.dns_resolver.resolve_sip_target(
+                &host,
+                dialog.remote_target.port,
+                dialog.remote_target.scheme.clone(),
+                None,
+            ).await.map_err(|e| ParseError::MalformedMessage(e))?;
+
+            let dest_addr = dest_addrs.into_iter().next()
+                .ok_or_else(|| ParseError::MalformedMessage(format!("No resolved addresses for {}", host)))?;
+
+            let _ = self.transaction_manager.send_request(reinvite_req, dest_addr).await;
+        }
+        Ok(())
+    }
+
+    /// Transfer an active call to a new target using REFER (RFC 3515).
+    pub async fn transfer(&self, dialog_id: &DialogId, target_uri: &str) -> Result<(), ParseError> {
+        let mut map = self.dialogs.lock().await;
+        if let Some(dialog) = map.get_mut(dialog_id) {
+            let refer_req = dialog.create_refer(target_uri);
+            let host = dialog.remote_target.host.clone();
+            
+            let dest_addrs = self.dns_resolver.resolve_sip_target(
+                &host,
+                dialog.remote_target.port,
+                dialog.remote_target.scheme.clone(),
+                None,
+            ).await.map_err(|e| ParseError::MalformedMessage(e))?;
+
+            let dest_addr = dest_addrs.into_iter().next()
+                .ok_or_else(|| ParseError::MalformedMessage(format!("No resolved addresses for {}", host)))?;
+
+            let _ = self.transaction_manager.send_request(refer_req, dest_addr).await;
+        }
+        Ok(())
+    }
+
+    /// Internal handler for TransactionManager events.
+    pub async fn handle_tm_event(
+        &self,
+        event: TransactionManagerEvent,
+        event_tx: &mpsc::Sender<UserAgentEvent>,
+    ) {
+        match event {
+            TransactionManagerEvent::ClientResponse { key, response } => {
+                let call_id_str = response.call_id().unwrap_or("").to_string();
+                
+                // Check if this response belongs to an active registration
+                let mut regs = self.registrations.lock().await;
+                if let Some(ctx) = regs.get_mut(&call_id_str) {
+                    if response.status_code == 200 {
+                        let _ = event_tx.send(UserAgentEvent::Registered { aor: ctx.aor.clone() }).await;
+                        regs.remove(&call_id_str);
+                    } else if response.status_code == 401 && ctx.attempts < 2 {
+                        ctx.attempts += 1;
+                        let ctx_clone = ctx.clone();
+                        drop(regs);
+                        self.handle_401_registration(&response, ctx_clone, call_id_str).await;
+                    } else if response.status_code >= 400 {
+                        let _ = event_tx.send(UserAgentEvent::RegistrationFailed {
+                            aor: ctx.aor.clone(),
+                            code: response.status_code,
+                            reason: response.reason_phrase.clone(),
+                        }).await;
+                        regs.remove(&call_id_str);
+                    }
+                    return; // Handled as registration
+                }
+                drop(regs);
+
+                // Existing pending invites handling...
+                let mut pending = self.pending_invites.lock().await;
+                if let Some((req, _dest)) = pending.get(&key) {
+                    if response.is_success() {
+                        if let Ok(dialog) = Dialog::from_client_response(req, &response) {
+                            let dialog_id = dialog.id.clone();
+                            let ack = dialog.create_ack();
+                            let dest_host = dialog.remote_target.host.clone();
+                            let dest_port = dialog.remote_target.port.unwrap_or(5060);
+
+                            if let Ok(dest_addr) = format!("{}:{}", dest_host, dest_port).parse::<SocketAddr>() {
+                                let _ = self.transaction_manager.send_request(ack, dest_addr).await;
+                            }
+
+                            if !response.body.is_empty() {
+                                if let Some((remote_rtp_addr, pt)) = extract_remote_rtp_info(&response.body) {
+                                    let mut media_map = self.media_sessions.lock().await;
+                                    if let Some(media) = media_map.get_mut(&dialog_id.call_id) {
+                                        media.remote_rtp_addr = Some(remote_rtp_addr);
+                                        media.payload_type = pt;
+                                    }
+                                }
+                            }
+
+                            let call_id_str = req.call_id().unwrap_or("").to_string();
+                            self.call_dialogs.lock().await.insert(call_id_str.clone(), dialog_id.clone());
+                            self.dialogs.lock().await.insert(dialog_id.clone(), dialog);
+                            let _ = event_tx
+                                .send(UserAgentEvent::CallAnswered {
+                                    call_id: call_id_str,
+                                })
+                                .await;
+                        }
+                        pending.remove(&key);
+                    } else if response.is_provisional() && response.status_code == 180 {
+                        if let Ok(_dialog) = Dialog::from_client_response(req, &response) {
+                            let _ = event_tx
+                                .send(UserAgentEvent::CallRinging {
+                                    call_id: req.call_id().unwrap_or("").to_string(),
+                                })
+                                .await;
+                        }
+                    } else if response.status_code == 401 || response.status_code == 407 {
+                        let call_id_str = req.call_id().unwrap_or("").to_string();
+                        let creds = {
+                            let mut cred_map = self.call_credentials.lock().await;
+                            if let Some((u, p, attempts)) = cred_map.get_mut(&call_id_str) {
+                                if *attempts < 2 {
+                                    *attempts += 1;
+                                    Some((u.clone(), p.clone()))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        };
+
+                        if let Some((username, password)) = creds {
+                            let req_clone = req.clone();
+                            let dest_clone = *_dest;
+                            pending.remove(&key);
+                            drop(pending);
+                            if self
+                                .retry_invite_with_auth(&req_clone, &response, dest_clone, &username, &password)
+                                .await
+                                .is_ok()
+                            {
+                                return;
+                            }
+                        } else {
+                            let _ = event_tx
+                                .send(UserAgentEvent::CallFailed {
+                                    call_id: call_id_str,
+                                    code: response.status_code,
+                                    reason: response.reason_phrase.clone(),
+                                })
+                                .await;
+                            pending.remove(&key);
+                        }
+                    } else if response.is_failure() {
+                        let _ = event_tx
+                            .send(UserAgentEvent::CallFailed {
+                                call_id: req.call_id().unwrap_or("").to_string(),
+                                code: response.status_code,
+                                reason: response.reason_phrase.clone(),
+                            })
+                            .await;
+                        pending.remove(&key);
+                    }
+                }
+            }
+            TransactionManagerEvent::NewIncomingRequest { key, request, source } => {
+                println!("handle_tm_event: NewIncomingRequest from {} method {:?}", source, request.method);
+                if request.method == Method::Invite {
+                    // Send 180 Ringing automatically
+                    let ringing_resp = SipResponse {
+                        version: SipVersion::two_dot_zero(),
+                        status_code: 180,
+                        reason_phrase: "Ringing".to_string(),
+                        headers: request.headers.clone(),
+                        body: vec![],
+                    };
+                    let _ = self.transaction_manager.send_response(&key, ringing_resp).await;
+                    println!("Sent 180 ringing");
+
+                    let call_id_str = request.call_id().unwrap_or("").to_string();
+                    let sdp = if request.body.is_empty() { None } else { Some(request.body.clone()) };
+                    let caller = request.headers.iter().find_map(|h| match h {
+                        Header::From(f) => Some(f.uri.to_string()),
+                        _ => None,
+                    }).unwrap_or_else(|| source.to_string());
+                    
+                    let target = request.headers.iter().find_map(|h| match h {
+                        Header::To(t) => Some(t.uri.to_string()),
+                        _ => None,
+                    }).unwrap_or_else(|| "".to_string());
+
+                    self.incoming_invites.lock().await.insert(call_id_str.clone(), (key, request));
+
+                    let _ = event_tx.send(UserAgentEvent::IncomingCall {
+                        call_id: call_id_str,
+                        from: caller,
+                        to: target,
+                        sdp,
+                    }).await;
+                } else if request.method == Method::Cancel {
+                    let ok_resp = SipResponse {
+                        version: SipVersion::two_dot_zero(),
+                        status_code: 200,
+                        reason_phrase: "OK".to_string(),
+                        headers: request.headers.clone(),
+                        body: vec![],
+                    };
+                    let _ = self.transaction_manager.send_response(&key, ok_resp).await;
+
+                    let call_id = request.call_id().unwrap_or("").to_string();
+                    if let Some((inv_key, inv_req)) = self.incoming_invites.lock().await.remove(&call_id) {
+                        let term_resp = SipResponse {
+                            version: SipVersion::two_dot_zero(),
+                            status_code: 487,
+                            reason_phrase: "Request Terminated".to_string(),
+                            headers: inv_req.headers,
+                            body: vec![],
+                        };
+                        let _ = self.transaction_manager.send_response(&inv_key, term_resp).await;
+                    }
+                    self.media_sessions.lock().await.remove(&call_id);
+                    let _ = event_tx
+                        .send(UserAgentEvent::CallFailed {
+                            call_id,
+                            code: 487,
+                            reason: "Request Terminated".to_string(),
+                        })
+                        .await;
+                } else if request.method == Method::Bye {
+                    let ok_resp = SipResponse {
+                        version: SipVersion::two_dot_zero(),
+                        status_code: 200,
+                        reason_phrase: "OK".to_string(),
+                        headers: request.headers.clone(),
+                        body: vec![],
+                    };
+                    let call_id = request.call_id().unwrap_or("").to_string();
+                    self.media_sessions.lock().await.remove(&call_id);
+                    self.call_dialogs.lock().await.remove(&call_id);
+                    let _ = event_tx.send(UserAgentEvent::CallHungUp {
+                        call_id,
+                    }).await;
+                    let _ = self.transaction_manager.send_response(&key, ok_resp).await;
+                } else if let Method::Extension(m) = &request.method {
+                    if m == "NOTIFY" {
+                        let ok_resp = SipResponse {
+                            version: SipVersion::two_dot_zero(),
+                            status_code: 200,
+                            reason_phrase: "OK".to_string(),
+                            headers: request.headers.clone(),
+                            body: vec![],
+                        };
+                        let _ = self.transaction_manager.send_response(&key, ok_resp).await;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub async fn answer(&self, call_id: &str, sdp: Option<Vec<u8>>) -> Result<(), ParseError> {
+        let mut incoming = self.incoming_invites.lock().await;
+        if let Some((key, req)) = incoming.remove(call_id) {
+            let mut headers = req.headers.clone();
+            
+            // Add To tag if missing (from 180 it wasn't added properly, doing it here for 200 OK)
+            let local_tag = format!("tag-{}", rand_id());
+            for h in headers.iter_mut() {
+                if let Header::To(t) = h {
+                    if t.tag.is_none() {
+                        t.tag = Some(local_tag.clone());
+                        t.parameters.push(("tag".to_string(), Some(local_tag.clone())));
+                    }
+                }
+            }
+
+            headers.push(Header::Contact(ContactValue::Addresses(vec![NameAddr {
+                display_name: None,
+                uri: SipUri {
+                    scheme: Scheme::Sip,
+                    user: Some("agent".to_string()),
+                    password: None,
+                    host: self.local_addr.ip().to_string(),
+                    port: Some(self.local_addr.port()),
+                    parameters: vec![],
+                    headers: vec![],
+                },
+                tag: None,
+                parameters: vec![],
+            }])));
+
+            let remote_info = if req.body.is_empty() {
+                None
+            } else {
+                extract_remote_rtp_info(&req.body)
+            };
+
+            let body = match sdp {
+                Some(custom) if !custom.is_empty() => custom,
+                _ => {
+                    let (remote_addr, pt) = match remote_info {
+                        Some((addr, pt)) => (Some(addr), pt),
+                        None => (None, 0),
+                    };
+                    let media = self.allocate_media_session(call_id, remote_addr, pt).await?;
+                    build_sdp(&self.local_addr.ip().to_string(), media.rtp_session.local_addr.port(), "sendrecv")
+                }
+            };
+            if !body.is_empty() {
+                headers.push(Header::ContentType("application/sdp".to_string()));
+                headers.push(Header::ContentLength(body.len() as u32));
+            }
+
+            let ok_resp = SipResponse {
+                version: SipVersion::two_dot_zero(),
+                status_code: 200,
+                reason_phrase: "OK".to_string(),
+                headers,
+                body,
+            };
+            
+            let _ = self.transaction_manager.send_response(&key, ok_resp).await;
+        }
+        Ok(())
+    }
+
+    pub async fn reject(&self, call_id: &str, status_code: u16) -> Result<(), ParseError> {
+        let mut incoming = self.incoming_invites.lock().await;
+        if let Some((key, req)) = incoming.remove(call_id) {
+            let mut headers = req.headers.clone();
+            
+            let local_tag = format!("tag-{}", rand_id());
+            for h in headers.iter_mut() {
+                if let Header::To(t) = h {
+                    if t.tag.is_none() {
+                        t.tag = Some(local_tag.clone());
+                        t.parameters.push(("tag".to_string(), Some(local_tag.clone())));
+                    }
+                }
+            }
+
+            let resp = SipResponse {
+                version: SipVersion::two_dot_zero(),
+                status_code,
+                reason_phrase: "Rejected".to_string(),
+                headers,
+                body: vec![],
+            };
+            
+            let _ = self.transaction_manager.send_response(&key, resp).await;
+        }
+        Ok(())
+    }
+
+    pub async fn register(
+        &self,
+        registrar: &str,
+        aor: &str,
+        username: &str,
+        password: &str,
+        expiry: u32,
+    ) -> Result<(), ParseError> {
+        let registrar_uri = parser::uri::sip_uri(registrar.as_bytes())
+            .map_err(|_| ParseError::MalformedMessage("Invalid registrar URI".into()))?.1;
+            
+        let aor_uri = parser::uri::sip_uri(aor.as_bytes())
+            .map_err(|_| ParseError::MalformedMessage("Invalid AoR URI".into()))?.1;
+
+        let host = registrar_uri.host.clone();
+        
+        let dest_addrs = self.dns_resolver.resolve_sip_target(
+            &host,
+            registrar_uri.port,
+            registrar_uri.scheme.clone(),
+            None,
+        ).await.map_err(|e| ParseError::MalformedMessage(e))?;
+
+        let dest_addr = dest_addrs.into_iter().next()
+            .ok_or_else(|| ParseError::MalformedMessage(format!("No resolved addresses for {}", host)))?;
+
+        let call_id = format!("reg-{}", rand_id());
+        let local_tag = format!("tag-{}", rand_id());
+        let branch_id = format!("z9hG4bK-{}", rand_id());
+
+        let headers = vec![
+            Header::Via(ViaHeader {
+                protocol: "SIP/2.0".to_string(),
+                transport: Transport::Udp,
+                host: self.local_addr.ip().to_string(),
+                port: Some(self.local_addr.port()),
+                branch: Some(branch_id.clone()),
+                parameters: vec![("branch".to_string(), Some(branch_id)), ("rport".to_string(), None)],
+            }),
+            Header::From(NameAddr {
+                display_name: None,
+                uri: aor_uri.clone(),
+                tag: Some(local_tag.clone()),
+                parameters: vec![("tag".to_string(), Some(local_tag))],
+            }),
+            Header::To(NameAddr {
+                display_name: None,
+                uri: aor_uri.clone(),
+                tag: None,
+                parameters: vec![],
+            }),
+            Header::CallId(call_id.clone()),
+            Header::CSeq(CSeqHeader {
+                sequence: 1,
+                method: Method::Register,
+            }),
+            Header::Contact(ContactValue::Addresses(vec![NameAddr {
+                display_name: None,
+                uri: SipUri {
+                    scheme: Scheme::Sip,
+                    user: Some(username.to_string()),
+                    password: None,
+                    host: self.local_addr.ip().to_string(),
+                    port: Some(self.local_addr.port()),
+                    parameters: vec![],
+                    headers: vec![],
+                },
+                tag: None,
+                parameters: vec![],
+            }])),
+            Header::MaxForwards(70),
+            Header::Other { name: "Expires".to_string(), value: expiry.to_string() },
+        ];
+
+        let req = SipRequest {
+            method: Method::Register,
+            uri: registrar_uri,
+            version: SipVersion::two_dot_zero(),
+            headers,
+            body: vec![],
+        };
+
+        let ctx = RegistrationContext {
+            registrar: registrar.to_string(),
+            aor: aor.to_string(),
+            username: username.to_string(),
+            password: password.to_string(),
+            expiry,
+            attempts: 1,
+            last_request: req.clone(),
+        };
+
+        self.registrations.lock().await.insert(call_id.clone(), ctx);
+        self.transaction_manager.send_request(req, dest_addr).await.map_err(|e| ParseError::MalformedMessage(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn handle_401_registration(&self, response: &SipResponse, ctx: RegistrationContext, call_id: String) {
+        let auth_header = response.headers.iter().find_map(|h| match h {
+            Header::WwwAuthenticate(val) => Some(val),
+            _ => None,
+        });
+
+        if let Some(auth_str) = auth_header {
+            let auth_map = auth::parse_www_authenticate(auth_str);
+            let realm = auth_map.get("realm").map(|s| s.as_str()).unwrap_or("");
+            let nonce = auth_map.get("nonce").map(|s| s.as_str()).unwrap_or("");
+            let opaque = auth_map.get("opaque").map(|s| s.as_str());
+            let algorithm = auth_map.get("algorithm").map(|s| s.as_str());
+
+            let registrar_uri = parser::uri::sip_uri(ctx.registrar.as_bytes()).unwrap().1;
+            let dest_addr: SocketAddr = format!("{}:{}", registrar_uri.host, registrar_uri.port.unwrap_or(5060)).parse().unwrap();
+
+            let uri_str = ctx.registrar.clone(); 
+            let digest = auth::calculate_digest(&ctx.username, &ctx.password, realm, nonce, "REGISTER", &uri_str);
+
+            let auth_hdr_str = auth::generate_authorization_header(
+                &ctx.username, realm, nonce, &uri_str, &digest, opaque, algorithm
+            );
+
+            let mut new_req = ctx.last_request.clone();
+            
+            let branch_id = format!("z9hG4bK-{}", rand_id());
+            for h in new_req.headers.iter_mut() {
+                match h {
+                    Header::Via(v) => {
+                        v.branch = Some(branch_id.clone());
+                        v.parameters.retain(|(k, _)| k != "branch");
+                        v.parameters.push(("branch".to_string(), Some(branch_id.clone())));
+                    }
+                    Header::CSeq(c) => {
+                        c.sequence += 1;
+                    }
+                    _ => {}
+                }
+            }
+            new_req.headers.push(Header::Authorization(auth_hdr_str));
+
+            let mut new_ctx = ctx.clone();
+            new_ctx.last_request = new_req.clone();
+            self.registrations.lock().await.insert(call_id, new_ctx);
+
+            let _ = self.transaction_manager.send_request(new_req, dest_addr).await;
+        }
+    }
+
+    async fn retry_invite_with_auth(
+        &self,
+        orig_req: &SipRequest,
+        response: &SipResponse,
+        dest_addr: SocketAddr,
+        username: &str,
+        password: &str,
+    ) -> Result<(), ParseError> {
+        let challenge_hdr = response.headers.iter().find_map(|h| match h {
+            Header::WwwAuthenticate(value) => Some(("WWW-Authenticate".to_string(), value.clone())),
+            Header::Other { name, value }
+                if name.eq_ignore_ascii_case("Proxy-Authenticate")
+                    || name.eq_ignore_ascii_case("WWW-Authenticate") =>
+            {
+                Some((name.clone(), value.clone()))
+            }
+            _ => None,
+        });
+
+        let (hdr_name, challenge_val) = challenge_hdr
+            .ok_or_else(|| ParseError::MalformedMessage("Missing auth challenge header".into()))?;
+        let auth_map = auth::parse_www_authenticate(&challenge_val);
+        let realm = auth_map.get("realm").map(|s| s.as_str()).unwrap_or("");
+        let nonce = auth_map.get("nonce").map(|s| s.as_str()).unwrap_or("");
+        let opaque = auth_map.get("opaque").map(|s| s.as_str());
+        let algorithm = auth_map.get("algorithm").map(|s| s.as_str());
+
+        let uri_str = orig_req.uri.to_string();
+        let digest = auth::calculate_digest(username, password, realm, nonce, "INVITE", &uri_str);
+        let auth_hdr_str = auth::generate_authorization_header(
+            username, realm, nonce, &uri_str, &digest, opaque, algorithm,
+        );
+
+        let mut new_req = orig_req.clone();
+        let new_branch = format!("z9hG4bK-{}", rand_id());
+        for h in new_req.headers.iter_mut() {
+            match h {
+                Header::Via(v) => {
+                    v.branch = Some(new_branch.clone());
+                    for (k, val) in v.parameters.iter_mut() {
+                        if k == "branch" {
+                            *val = Some(new_branch.clone());
+                        }
+                    }
+                }
+                Header::CSeq(c) => {
+                    c.sequence += 1;
+                }
+                _ => {}
+            }
+        }
+        let resp_hdr_name = if hdr_name.eq_ignore_ascii_case("Proxy-Authenticate") {
+            "Proxy-Authorization"
+        } else {
+            "Authorization"
+        };
+        new_req.headers.push(Header::Other {
+            name: resp_hdr_name.to_string(),
+            value: auth_hdr_str,
+        });
+
+        let new_key = self
+            .transaction_manager
+            .send_request(new_req.clone(), dest_addr)
+            .await
+            .map_err(|e| ParseError::MalformedMessage(e.to_string()))?;
+
+        self.pending_invites
+            .lock()
+            .await
+            .insert(new_key, (new_req, dest_addr));
+        Ok(())
+    }
+}
+
+fn build_sdp(ip: &str, port: u16, direction: &str) -> Vec<u8> {
+    format!(
+        "v=0\r\n\
+         o=- 12345 12346 IN IP4 {ip}\r\n\
+         s=-\r\n\
+         c=IN IP4 {ip}\r\n\
+         t=0 0\r\n\
+         m=audio {port} RTP/AVP 0 8 101\r\n\
+         a=rtpmap:0 PCMU/8000\r\n\
+         a=rtpmap:8 PCMA/8000\r\n\
+         a=rtpmap:101 telephone-event/8000\r\n\
+         a=fmtp:101 0-16\r\n\
+         a={direction}\r\n"
+    )
+    .into_bytes()
+}
+
+fn extract_remote_rtp_info(sdp_bytes: &[u8]) -> Option<(SocketAddr, u8)> {
+    let sdp = parse_sdp(sdp_bytes).ok()?;
+    let audio_media = sdp
+        .media_descriptions
+        .iter()
+        .find(|m| m.media_type == "audio")?;
+
+    let ip_str = audio_media
+        .connection
+        .as_ref()
+        .or(sdp.connection.as_ref())?
+        .address
+        .as_str();
+
+    let addr: SocketAddr = format!("{}:{}", ip_str, audio_media.port).parse().ok()?;
+    let pt = audio_media
+        .formats
+        .iter()
+        .copied()
+        .find(|&f| f == 0 || f == 8)
+        .or_else(|| audio_media.formats.first().copied())
+        .unwrap_or(0) as u8;
+
+    Some((addr, pt))
+}
+
+fn rand_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1000);
+    format!("{:x}", COUNTER.fetch_add(1, Ordering::Relaxed))
+}
+
+fn extract_tag(headers: &[Header], is_from: bool) -> Option<String> {
+    headers.iter().find_map(|h| match h {
+        Header::From(f) if is_from => f.tag.clone(),
+        Header::To(t) if !is_from => t.tag.clone(),
+        _ => None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_user_agent_creation() {
+        let (ua, _rx) = UserAgent::new("127.0.0.1:0").await.unwrap();
+        assert!(ua.local_addr.port() > 0);
+    }
+
+    #[tokio::test]
+    async fn test_user_agent_make_call() {
+        let (server_tp, _server_rx) = UdpTransport::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server_tp.local_addr();
+
+        let (ua, _rx) = UserAgent::new("127.0.0.1:0").await.unwrap();
+        let target_uri = format!("sip:bob@127.0.0.1:{}", server_addr.port());
+
+        let result = ua.make_call(&target_uri, None).await;
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_user_agent_real_audio_call() {
+        let (bob, mut bob_rx) = UserAgent::new("127.0.0.1:0").await.unwrap();
+        let (alice, mut alice_rx) = UserAgent::new("127.0.0.1:0").await.unwrap();
+
+        let target_uri = format!("sip:bob@127.0.0.1:{}", bob.local_addr.port());
+        alice.make_call(&target_uri, None).await.unwrap();
+
+        // Bob receives IncomingCall with Alice's SDP
+        let incoming_call_id = loop {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(2), bob_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let UserAgentEvent::IncomingCall { call_id, sdp, .. } = ev {
+                assert!(sdp.is_some());
+                break call_id;
+            }
+        };
+
+        // Bob answers without custom SDP -> auto-binds RtpSession & negotiates Alice's RTP port
+        bob.answer(&incoming_call_id, None).await.unwrap();
+
+        // Alice receives CallAnswered and negotiates Bob's RTP port
+        let alice_call_id = loop {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(2), alice_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let UserAgentEvent::CallAnswered { call_id } = ev {
+                break call_id;
+            }
+        };
+
+        assert_eq!(alice_call_id, incoming_call_id);
+        assert!(alice.remote_rtp_addr(&alice_call_id).await.is_some());
+        assert!(bob.remote_rtp_addr(&incoming_call_id).await.is_some());
+
+        // Alice sends an audio frame to Bob -> Bob receives UserAgentEvent::AudioFrame
+        alice
+            .send_audio_frame(&alice_call_id, vec![0x7F; 160], 160)
+            .await
+            .unwrap();
+
+        let got_audio = loop {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(2), bob_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let UserAgentEvent::AudioFrame { call_id, payload, .. } = ev {
+                assert_eq!(call_id, incoming_call_id);
+                assert_eq!(payload, vec![0x7F; 160]);
+                break true;
+            }
+        };
+        assert!(got_audio);
+
+        // Alice sends DTMF '5' to Bob
+        alice.send_dtmf(&alice_call_id, '5', 160).await.unwrap();
+        let got_dtmf = loop {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(2), bob_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let UserAgentEvent::AudioFrame { payload_type, .. } = ev {
+                assert_eq!(payload_type, 101);
+                break true;
+            }
+        };
+        assert!(got_dtmf);
+    }
+
+    #[tokio::test]
+    async fn test_user_agent_cancel_outgoing_call() {
+        let (bob, mut bob_rx) = UserAgent::new("127.0.0.1:0").await.unwrap();
+        let (alice, _alice_rx) = UserAgent::new("127.0.0.1:0").await.unwrap();
+
+        let target_uri = format!("sip:bob@127.0.0.1:{}", bob.local_addr.port());
+        alice.make_call(&target_uri, None).await.unwrap();
+
+        let incoming_call_id = loop {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(2), bob_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let UserAgentEvent::IncomingCall { call_id, .. } = ev {
+                break call_id;
+            }
+        };
+
+        // Alice cancels before Bob answers
+        alice.cancel(&incoming_call_id).await.unwrap();
+
+        let got_cancel = loop {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(2), bob_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let UserAgentEvent::CallFailed { call_id, code, .. } = ev {
+                assert_eq!(call_id, incoming_call_id);
+                assert_eq!(code, 487);
+                break true;
+            }
+        };
+        assert!(got_cancel);
+    }
+}

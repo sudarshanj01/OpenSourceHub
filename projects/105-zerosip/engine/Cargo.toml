@@ -1,0 +1,12 @@
+[workspace]
+# Cargo workspaces let you manage multiple related crates (libraries/binaries) in one repo.
+# All crates share a single Cargo.lock and can depend on each other easily.
+# The "resolver = 2" uses the modern dependency resolution algorithm (default for edition 2021+).
+resolver = "2"
+
+members = [
+    "sip-core",     # The real protocol engine — pure Rust, no language-specific code
+    "sip-ffi",      # Thin extern "C" wrapper for C-ABI consumers (Go, Ruby, Java/JNI, etc.)
+    "sip-python",   # Python bindings via PyO3 (stub for Phase 5)
+    "sip-node",     # Node.js bindings via napi-rs (stub for Phase 7)
+]

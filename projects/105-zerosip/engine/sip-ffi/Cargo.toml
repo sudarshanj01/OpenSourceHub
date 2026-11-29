@@ -1,0 +1,13 @@
+[package]
+name = "sip-ffi"
+version = "0.1.0"
+edition = "2021"
+description = "C-ABI (extern \"C\") bindings for sip-core — consumed by Go (cgo), C, C++, etc."
+
+[lib]
+name = "sip_ffi"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sip-core = { package = "sip-core-2026", path = "../sip-core" }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "time", "sync"] }

@@ -1,0 +1,14 @@
+[package]
+name = "sip-python"
+version = "0.1.0"
+edition = "2021"
+description = "Python bindings for sip-core via PyO3"
+
+[lib]
+name = "sip_python"
+crate-type = ["cdylib"]
+
+[dependencies]
+sip-core = { package = "sip-core-2026", path = "../sip-core" }
+pyo3 = { version = "0.21", features = ["extension-module", "abi3-py38"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "time", "sync"] }
