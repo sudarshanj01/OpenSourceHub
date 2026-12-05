@@ -6,7 +6,6 @@
 
 ---
 
-
 ## 💡 The Philosophy
 
 ### 1. Code is Not the Moat — Execution, Polish & Scaling Are
