@@ -96,6 +96,20 @@ Every project contains a production-ready reverse proxy configuration block. To 
 
 ---
 
+## 👋 Welcome to Contribute
+
+Whether you're a seasoned developer, a designer, a student, or just getting started with open source — **you are welcome here!** Every contribution, big or small, makes OpenSourceHub better for everyone.
+
+- 🐛 Report bugs or suggest new features
+- 📖 Improve documentation and translations
+- 💻 Build new projects or fix existing ones
+- 🎨 Help with UI/UX and design
+- 📣 Spread the word and share with your community
+
+No contribution is too small. Dive in, open an issue, or submit a pull request — we'd love to have you!
+
+---
+
 ## 🤝 Open-Source Community & Contributing
 
 OpenSourceHub is built by and for the open-source community. We welcome contributions from developers, designers, indie hackers, and students worldwide!
