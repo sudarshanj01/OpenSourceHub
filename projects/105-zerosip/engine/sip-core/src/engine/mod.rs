@@ -8,6 +8,7 @@
 // inside a single async Tokio runtime.
 
 pub mod dispatcher;
+pub mod store;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
