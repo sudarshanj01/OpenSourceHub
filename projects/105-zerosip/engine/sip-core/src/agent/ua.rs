@@ -1678,6 +1678,7 @@ fn rand_id() -> String {
     format!("{:016x}", hasher.finish())
 }
 
+#[allow(dead_code)]
 fn extract_tag(headers: &[Header], is_from: bool) -> Option<String> {
     headers.iter().find_map(|h| match h {
         Header::From(f) if is_from => f.tag.clone(),

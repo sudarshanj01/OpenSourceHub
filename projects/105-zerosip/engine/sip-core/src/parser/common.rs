@@ -72,6 +72,7 @@ pub fn sws(input: &[u8]) -> IResult<&[u8], &[u8]> {
 ///
 /// Allows optional whitespace before and after the colon:
 ///   "Via: ..." and "Via : ..." and "Via:..." are all valid.
+#[allow(dead_code)]
 pub fn hcolon(input: &[u8]) -> IResult<&[u8], ()> {
     let (input, _) = sp_or_htab0(input)?;
     let (input, _) = tag(b":")(input)?;

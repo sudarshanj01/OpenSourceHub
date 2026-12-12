@@ -16,6 +16,7 @@ use crate::types::SipMessage;
 /// Async TCP Transport manager for SIP messages over TCP (RFC 3261 §18.1.1).
 pub struct TcpTransport {
     pub local_addr: SocketAddr,
+    #[allow(dead_code)]
     listener: Arc<TcpListener>,
 }
 

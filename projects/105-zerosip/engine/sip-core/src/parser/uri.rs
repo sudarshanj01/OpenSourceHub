@@ -31,6 +31,7 @@ use crate::types::{SipUri, Scheme};
 
 /// Characters that are valid in the user part of a SIP URI.
 /// Notably excludes '@', ':', and whitespace.
+#[allow(dead_code)]
 fn is_user_char(b: u8) -> bool {
     b.is_ascii_alphanumeric()
         || b == b'-'
