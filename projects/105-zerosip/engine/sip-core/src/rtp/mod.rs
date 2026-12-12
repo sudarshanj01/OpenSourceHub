@@ -9,6 +9,7 @@ pub mod jitter;
 pub mod rtcp;
 pub mod dtmf;
 pub mod srtp;
+pub mod dsp;
 
 pub use packet::RtpPacket;
 pub use session::RtpSession;

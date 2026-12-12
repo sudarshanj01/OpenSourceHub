@@ -7,6 +7,8 @@
 // location/registrar tracking, and bidirectional RTP relaying + audio forking
 // inside a single async Tokio runtime.
 
+pub mod dispatcher;
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
