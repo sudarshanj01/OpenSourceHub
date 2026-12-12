@@ -22,6 +22,16 @@ Every project solves a concrete, high-utility operational challenge without ente
 
 ---
 
+## 📚 Published Open-Source Libraries
+
+Installable, zero-bloat packages maintained under OpenSourceHub:
+
+| Library | Packages & Install | Summary | Source |
+| :--- | :--- | :--- | :--- |
+| **ZeroSIP** | [npm](https://www.npmjs.com/package/zerosip) (`npm i zerosip`) · [PyPI](https://pypi.org/project/zerosip/) (`pip install zerosip`) · [Go](projects/105-zerosip/engine/sip-go/README.md) · [Java / C FFI](projects/105-zerosip/engine/sip-ffi/README.md) | Pure-Rust, zero-C-compiler SIP, SDP, RTP & Voice AI media engine replacing PJSIP/PJSUA | [`105-zerosip`](projects/105-zerosip/) |
+
+---
+
 ## 🌟 Featured Live Products
 
 | Product | Live URL | Summary | Stack & Source |
