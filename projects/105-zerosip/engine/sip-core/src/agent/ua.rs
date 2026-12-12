@@ -377,7 +377,10 @@ impl UserAgent {
                 .next()
                 .ok_or_else(|| ParseError::MalformedMessage(format!("No resolved addresses for {}", host)))?;
 
-            let _ = self.transaction_manager.send_request(bye_req, dest_addr).await;
+            self.transaction_manager
+                .send_request(bye_req, dest_addr)
+                .await
+                .map_err(|e| ParseError::MalformedMessage(e.to_string()))?;
             dialog.state = crate::dialog::DialogState::Terminated;
         }
         self.media_sessions.lock().await.remove(&dialog_id.call_id);
@@ -845,7 +848,12 @@ impl UserAgent {
     pub async fn answer(&self, call_id: &str, sdp: Option<Vec<u8>>) -> Result<(), ParseError> {
         let mut incoming = self.incoming_invites.lock().await;
         if let Some((key, req)) = incoming.remove(call_id) {
-            let mut headers = req.headers.clone();
+            let mut headers: Vec<Header> = req
+                .headers
+                .iter()
+                .filter(|h| !matches!(h, Header::Contact(_) | Header::ContentType(_) | Header::ContentLength(_)))
+                .cloned()
+                .collect();
             
             // Add To tag if missing (from 180 it wasn't added properly, doing it here for 200 OK)
             let local_tag = format!("tag-{}", rand_id());
@@ -921,7 +929,12 @@ impl UserAgent {
     pub async fn reject(&self, call_id: &str, status_code: u16) -> Result<(), ParseError> {
         let mut incoming = self.incoming_invites.lock().await;
         if let Some((key, req)) = incoming.remove(call_id) {
-            let mut headers = req.headers.clone();
+            let mut headers: Vec<Header> = req
+                .headers
+                .iter()
+                .filter(|h| !matches!(h, Header::Contact(_) | Header::ContentType(_) | Header::ContentLength(_)))
+                .cloned()
+                .collect();
             
             let local_tag = format!("tag-{}", rand_id());
             for h in headers.iter_mut() {
@@ -1425,6 +1438,20 @@ mod tests {
             }
         };
         assert!(got_dtmf);
+
+        // Alice hangs up -> Bob MUST receive CallHungUp (regression test for Via branch serialization)
+        alice.hangup_by_call_id(&alice_call_id).await.unwrap();
+        let got_bye = loop {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(2), bob_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let UserAgentEvent::CallHungUp { call_id } = ev {
+                assert_eq!(call_id, incoming_call_id);
+                break true;
+            }
+        };
+        assert!(got_bye);
     }
 
     #[tokio::test]

@@ -63,10 +63,19 @@ impl ViaHeader {
         if let Some(port) = self.port {
             write!(s, ":{}", port).unwrap();
         }
+        let mut has_branch = false;
         for (key, value) in &self.parameters {
+            if key.eq_ignore_ascii_case("branch") {
+                has_branch = true;
+            }
             match value {
                 Some(v) => write!(s, ";{}={}", key, v).unwrap(),
                 None => write!(s, ";{}", key).unwrap(),
+            }
+        }
+        if !has_branch {
+            if let Some(ref b) = self.branch {
+                write!(s, ";branch={}", b).unwrap();
             }
         }
         s
