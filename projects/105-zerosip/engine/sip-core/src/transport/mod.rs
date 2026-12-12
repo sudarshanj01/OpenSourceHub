@@ -7,6 +7,7 @@ pub mod tcp;
 pub mod tls;
 pub mod dns;
 pub mod stun;
+pub mod ice;
 
 pub use udp::{UdpTransport, IncomingMessage};
 pub use tcp::TcpTransport;

@@ -24,6 +24,11 @@ rustls = "0.23"
 tokio-rustls = "0.26"
 rustls-native-certs = "0.8"
 hickory-resolver = "0.24"
+aes = "0.8"
+ctr = "0.9"
+hmac = "0.12"
+sha1 = "0.10"
+base64 = "0.22"
 
 [dev-dependencies]
 criterion = "0.5"

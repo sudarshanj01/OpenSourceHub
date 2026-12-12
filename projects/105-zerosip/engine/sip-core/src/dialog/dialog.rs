@@ -219,12 +219,31 @@ impl Dialog {
             .collect()
     }
 
+    /// Determine the SIP transport required for in-dialog requests based on `remote_target`.
+    pub fn preferred_transport(&self) -> Transport {
+        if self.remote_target.scheme == crate::types::Scheme::Sips {
+            return Transport::Tls;
+        }
+        for (k, v) in &self.remote_target.parameters {
+            if k.eq_ignore_ascii_case("transport") {
+                if let Some(val) = v {
+                    if val.eq_ignore_ascii_case("tls") {
+                        return Transport::Tls;
+                    } else if val.eq_ignore_ascii_case("tcp") {
+                        return Transport::Tcp;
+                    }
+                }
+            }
+        }
+        Transport::Udp
+    }
+
     /// Construct an ACK request for a 2xx response to an INVITE in this dialog.
     pub fn create_ack(&self) -> SipRequest {
         let mut headers = vec![
             Header::Via(ViaHeader {
                 protocol: "SIP/2.0".to_string(),
-                transport: Transport::Udp,
+                transport: self.preferred_transport(),
                 host: "127.0.0.1".to_string(),
                 port: None,
                 branch: Some(format!("z9hG4bK-ack-{}", self.local_seq)),
@@ -266,7 +285,7 @@ impl Dialog {
         let mut headers = vec![
             Header::Via(ViaHeader {
                 protocol: "SIP/2.0".to_string(),
-                transport: Transport::Udp,
+                transport: self.preferred_transport(),
                 host: "127.0.0.1".to_string(),
                 port: None,
                 branch: Some(format!("z9hG4bK-reinv-{}", self.local_seq)),
@@ -315,7 +334,7 @@ impl Dialog {
             headers: vec![
                 Header::Via(ViaHeader {
                     protocol: "SIP/2.0".to_string(),
-                    transport: Transport::Udp,
+                    transport: self.preferred_transport(),
                     host: "127.0.0.1".to_string(),
                     port: None,
                     branch: Some(format!("z9hG4bK-ref-{}", self.local_seq)),
@@ -354,7 +373,7 @@ impl Dialog {
         let mut headers = vec![
             Header::Via(ViaHeader {
                 protocol: "SIP/2.0".to_string(),
-                transport: Transport::Udp,
+                transport: self.preferred_transport(),
                 host: "127.0.0.1".to_string(),
                 port: None,
                 branch: Some(format!("z9hG4bK-bye-{}", self.local_seq)),
@@ -513,5 +532,22 @@ Content-Length: 0\r\n\
             server_dialog.route_set,
             vec!["<sip:p2.biloxi.com;lr>", "<sip:p1.atlanta.com;lr>"]
         );
+    }
+
+    #[test]
+    fn test_dialog_in_dialog_transport_selection() {
+        let (req, resp) = sample_invite_and_response();
+        let mut dialog = Dialog::from_client_response(&req, &resp).unwrap();
+        assert_eq!(dialog.preferred_transport(), Transport::Udp);
+
+        dialog.remote_target.parameters.push(("transport".to_string(), Some("tcp".to_string())));
+        assert_eq!(dialog.preferred_transport(), Transport::Tcp);
+        let bye_tcp = dialog.create_bye();
+        assert!(matches!(bye_tcp.headers[0], Header::Via(ref v) if v.transport == Transport::Tcp));
+
+        dialog.remote_target.scheme = crate::types::Scheme::Sips;
+        assert_eq!(dialog.preferred_transport(), Transport::Tls);
+        let bye_tls = dialog.create_bye();
+        assert!(matches!(bye_tls.headers[0], Header::Via(ref v) if v.transport == Transport::Tls));
     }
 }
