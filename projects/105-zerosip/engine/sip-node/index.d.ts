@@ -43,6 +43,9 @@ export type SipUserAgentEvent =
 export declare class NodeUserAgent {
   constructor(bindAddr: string)
   get localAddr(): string
+  setPublicIp(ip: string): void
+  discoverPublicIp(stunServer: string): string
+  sendOptions(targetUri: string): string
   makeCall(targetUri: string, sdp?: Buffer | undefined | null): string
   makeCallWithAuth(
     targetUri: string,
@@ -62,4 +65,30 @@ export declare class NodeUserAgent {
   sendPcmAudio(callId: string, pcmSamples: Array<number>, sampleRate: number): void
   sendDtmf(callId: string, digit: string, durationMs: number): void
   pollEvent(): SipUserAgentEvent | null
+}
+
+/** Multi-IP SIP registrar & proxy router (Kamailio-style, zero global singletons). */
+export declare class NodeSipEngine {
+  constructor()
+  addUdpListener(bindAddr: string): string
+  listenerAddrs(): Array<string>
+  registerLocation(aor: string, contactAddr: string): void
+  lookupLocation(aor: string): string | null
+}
+
+export interface RelayAudioTapEvent {
+  sessionId: string
+  leg: 'a' | 'b'
+  payloadType: number
+  sequenceNumber: number
+  payload: Buffer
+}
+
+/** Bidirectional symmetric RTP relay with live Voice AI audio tapping (RTPEngine-style). */
+export declare class NodeMediaRelay {
+  constructor(sessionId: string, bindIp: string)
+  get aLegAddr(): string
+  get bLegAddr(): string
+  setPeers(aPeer?: string | undefined | null, bPeer?: string | undefined | null): void
+  pollTapEvent(): RelayAudioTapEvent | null
 }

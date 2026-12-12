@@ -86,6 +86,7 @@ use crate::transport::dns::DnsResolver;
 /// High-level User Agent engine for making and receiving SIP calls.
 pub struct UserAgent {
     pub local_addr: SocketAddr,
+    public_ip: Arc<Mutex<Option<std::net::IpAddr>>>,
     transaction_manager: Arc<TransactionManager>,
     dns_resolver: Arc<DnsResolver>,
     dialogs: Arc<Mutex<HashMap<DialogId, Dialog>>>,
@@ -150,6 +151,7 @@ impl UserAgent {
 
         let ua = Arc::new(UserAgent {
             local_addr,
+            public_ip: Arc::new(Mutex::new(None)),
             transaction_manager,
             dns_resolver,
             dialogs: Arc::clone(&dialogs),
@@ -171,6 +173,119 @@ impl UserAgent {
         });
 
         Ok((ua, ua_event_rx))
+    }
+
+    /// Explicitly set the public IP address advertised in SDP, Via, and Contact headers (e.g. behind NAT).
+    pub async fn set_public_ip(&self, ip: std::net::IpAddr) {
+        *self.public_ip.lock().await = Some(ip);
+    }
+
+    /// Query a STUN server (e.g. "stun.l.google.com:19302" or "74.125.250.129:19302") and cache
+    /// the discovered public IP so outgoing/answered calls advertise a routable address in SDP.
+    pub async fn discover_public_ip(&self, stun_server: &str) -> Result<SocketAddr, ParseError> {
+        let addr: SocketAddr = stun_server
+            .parse()
+            .map_err(|_| ParseError::MalformedMessage(format!("Invalid STUN server address: {}", stun_server)))?;
+        let sock = tokio::net::UdpSocket::bind("0.0.0.0:0")
+            .await
+            .map_err(|e| ParseError::MalformedMessage(e.to_string()))?;
+        let mapped = crate::transport::stun::discover_mapped_addr(&sock, addr, std::time::Duration::from_secs(3))
+            .await
+            .map_err(|e| ParseError::MalformedMessage(format!("STUN discovery failed: {}", e)))?;
+        *self.public_ip.lock().await = Some(mapped.ip());
+        Ok(mapped)
+    }
+
+    /// Resolve the IP address to advertise for a given remote peer (never returns `0.0.0.0`).
+    async fn advertised_ip_for(&self, dest: SocketAddr) -> String {
+        if let Some(ip) = *self.public_ip.lock().await {
+            return ip.to_string();
+        }
+        let local_ip = self.local_addr.ip();
+        if !local_ip.is_unspecified() {
+            return local_ip.to_string();
+        }
+        // Zero-packet OS routing-table lookup to pick the real outbound interface IP
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect(dest).is_ok() {
+                if let Ok(addr) = sock.local_addr() {
+                    if !addr.ip().is_unspecified() {
+                        return addr.ip().to_string();
+                    }
+                }
+            }
+        }
+        "127.0.0.1".to_string()
+    }
+
+    /// Send a SIP OPTIONS ping/keepalive request to a peer or trunk.
+    pub async fn send_options(&self, target_uri_str: &str) -> Result<TransactionKey, ParseError> {
+        let target_uri = parser::uri::sip_uri(target_uri_str.as_bytes())
+            .map_err(|_| ParseError::MalformedMessage("Invalid OPTIONS target SIP URI".into()))?
+            .1;
+        let dest_addrs = self
+            .dns_resolver
+            .resolve_sip_target(&target_uri.host, target_uri.port, target_uri.scheme.clone(), None)
+            .await
+            .map_err(ParseError::MalformedMessage)?;
+        let dest_addr = dest_addrs
+            .into_iter()
+            .next()
+            .ok_or_else(|| ParseError::MalformedMessage(format!("No resolved addresses for {}", target_uri.host)))?;
+
+        let adv_ip = self.advertised_ip_for(dest_addr).await;
+        let call_id = format!("opt-{}", rand_id());
+        let local_tag = format!("tag-{}", rand_id());
+        let branch_id = format!("z9hG4bK-{}", rand_id());
+
+        let req = SipRequest {
+            method: Method::Options,
+            uri: target_uri.clone(),
+            version: SipVersion::two_dot_zero(),
+            headers: vec![
+                Header::Via(ViaHeader {
+                    protocol: "SIP/2.0".to_string(),
+                    transport: Transport::Udp,
+                    host: adv_ip.clone(),
+                    port: Some(self.local_addr.port()),
+                    branch: Some(branch_id.clone()),
+                    parameters: vec![("branch".to_string(), Some(branch_id)), ("rport".to_string(), None)],
+                }),
+                Header::From(NameAddr {
+                    display_name: None,
+                    uri: SipUri {
+                        scheme: Scheme::Sip,
+                        user: Some("agent".to_string()),
+                        password: None,
+                        host: adv_ip,
+                        port: Some(self.local_addr.port()),
+                        parameters: vec![],
+                        headers: vec![],
+                    },
+                    tag: Some(local_tag.clone()),
+                    parameters: vec![("tag".to_string(), Some(local_tag))],
+                }),
+                Header::To(NameAddr {
+                    display_name: None,
+                    uri: target_uri,
+                    tag: None,
+                    parameters: vec![],
+                }),
+                Header::CallId(call_id),
+                Header::CSeq(CSeqHeader {
+                    sequence: 1,
+                    method: Method::Options,
+                }),
+                Header::MaxForwards(70),
+                Header::ContentLength(0),
+            ],
+            body: vec![],
+        };
+
+        self.transaction_manager
+            .send_request(req, dest_addr)
+            .await
+            .map_err(|e| ParseError::MalformedMessage(e.to_string()))
     }
 
     /// Place an outgoing call with optional SIP Digest credentials (used on 401/407 challenges).
@@ -219,13 +334,14 @@ impl UserAgent {
 
         let call_id = format!("call-{}", rand_id());
         let local_tag = format!("tag-{}", rand_id());
+        let adv_ip = self.advertised_ip_for(dest_addr).await;
 
         // Bind an RTP session automatically when caller doesn't supply a custom SDP
         let body = match local_sdp {
             Some(sdp) if !sdp.is_empty() => sdp,
             _ => {
                 let media = self.allocate_media_session(&call_id, None, 0).await?;
-                build_sdp(&self.local_addr.ip().to_string(), media.rtp_session.local_addr.port(), "sendrecv")
+                build_sdp(&adv_ip, media.rtp_session.local_addr.port(), "sendrecv")
             }
         };
 
@@ -234,7 +350,7 @@ impl UserAgent {
             Header::Via(ViaHeader {
                 protocol: "SIP/2.0".to_string(),
                 transport: Transport::Udp,
-                host: self.local_addr.ip().to_string(),
+                host: adv_ip.clone(),
                 port: Some(self.local_addr.port()),
                 branch: Some(branch_id.clone()),
                 parameters: vec![("branch".to_string(), Some(branch_id)), ("rport".to_string(), None)],
@@ -245,7 +361,7 @@ impl UserAgent {
                     scheme: Scheme::Sip,
                     user: Some("agent".to_string()),
                     password: None,
-                    host: self.local_addr.ip().to_string(),
+                    host: adv_ip.clone(),
                     port: Some(self.local_addr.port()),
                     parameters: vec![],
                     headers: vec![],
@@ -753,7 +869,62 @@ impl UserAgent {
             TransactionManagerEvent::NewIncomingRequest { key, request, source } => {
                 println!("handle_tm_event: NewIncomingRequest from {} method {:?}", source, request.method);
                 if request.method == Method::Invite {
-                    // Send 180 Ringing automatically
+                    let call_id_str = request.call_id().unwrap_or("").to_string();
+
+                    // Handle in-dialog re-INVITE (hold / resume / SDP update) without sending 180 Ringing
+                    if self.call_dialogs.lock().await.contains_key(&call_id_str) {
+                        let rtp_port = self
+                            .media_sessions
+                            .lock()
+                            .await
+                            .get(&call_id_str)
+                            .map(|m| m.rtp_session.local_addr.port())
+                            .unwrap_or(0);
+                        let req_sdp_str = String::from_utf8_lossy(&request.body);
+                        let resp_dir = if req_sdp_str.contains("a=sendonly") {
+                            "recvonly"
+                        } else if req_sdp_str.contains("a=inactive") {
+                            "inactive"
+                        } else {
+                            "sendrecv"
+                        };
+                        let adv_ip = self.advertised_ip_for(source).await;
+                        let body = if rtp_port > 0 {
+                            build_sdp(&adv_ip, rtp_port, resp_dir)
+                        } else {
+                            vec![]
+                        };
+                        let mut headers: Vec<Header> = request
+                            .headers
+                            .iter()
+                            .filter(|h| !matches!(h, Header::ContentType(_) | Header::ContentLength(_)))
+                            .cloned()
+                            .collect();
+                        // RFC 4028 Session Timers: echo Session-Expires + Require: timer if requested
+                        if request.headers.iter().any(|h| matches!(h, Header::Other { name, .. } if name.eq_ignore_ascii_case("Session-Expires"))) {
+                            if !headers.iter().any(|h| matches!(h, Header::Other { name, .. } if name.eq_ignore_ascii_case("Require"))) {
+                                headers.push(Header::Other {
+                                    name: "Require".to_string(),
+                                    value: "timer".to_string(),
+                                });
+                            }
+                        }
+                        if !body.is_empty() {
+                            headers.push(Header::ContentType("application/sdp".to_string()));
+                            headers.push(Header::ContentLength(body.len() as u32));
+                        }
+                        let ok_resp = SipResponse {
+                            version: SipVersion::two_dot_zero(),
+                            status_code: 200,
+                            reason_phrase: "OK".to_string(),
+                            headers,
+                            body,
+                        };
+                        let _ = self.transaction_manager.send_response(&key, ok_resp).await;
+                        return;
+                    }
+
+                    // Send 180 Ringing automatically for new incoming INVITEs
                     let ringing_resp = SipResponse {
                         version: SipVersion::two_dot_zero(),
                         status_code: 180,
@@ -764,7 +935,6 @@ impl UserAgent {
                     let _ = self.transaction_manager.send_response(&key, ringing_resp).await;
                     println!("Sent 180 ringing");
 
-                    let call_id_str = request.call_id().unwrap_or("").to_string();
                     let sdp = if request.body.is_empty() { None } else { Some(request.body.clone()) };
                     let caller = request.headers.iter().find_map(|h| match h {
                         Header::From(f) => Some(f.uri.to_string()),
@@ -828,8 +998,29 @@ impl UserAgent {
                         call_id,
                     }).await;
                     let _ = self.transaction_manager.send_response(&key, ok_resp).await;
+                } else if request.method == Method::Options {
+                    // RFC 3261 §11: respond 200 OK with supported methods so carriers keep trunks reachable
+                    let mut headers: Vec<Header> = request
+                        .headers
+                        .iter()
+                        .filter(|h| !matches!(h, Header::ContentType(_) | Header::ContentLength(_)))
+                        .cloned()
+                        .collect();
+                    headers.push(Header::Other {
+                        name: "Allow".to_string(),
+                        value: "INVITE, ACK, BYE, CANCEL, OPTIONS, REGISTER, REFER, NOTIFY, UPDATE, PRACK".to_string(),
+                    });
+                    headers.push(Header::ContentLength(0));
+                    let ok_resp = SipResponse {
+                        version: SipVersion::two_dot_zero(),
+                        status_code: 200,
+                        reason_phrase: "OK".to_string(),
+                        headers,
+                        body: vec![],
+                    };
+                    let _ = self.transaction_manager.send_response(&key, ok_resp).await;
                 } else if let Method::Extension(m) = &request.method {
-                    if m == "NOTIFY" {
+                    if m == "NOTIFY" || m == "UPDATE" || m == "PRACK" {
                         let ok_resp = SipResponse {
                             version: SipVersion::two_dot_zero(),
                             status_code: 200,
@@ -898,6 +1089,22 @@ impl UserAgent {
                     build_sdp(&self.local_addr.ip().to_string(), media.rtp_session.local_addr.port(), "sendrecv")
                 }
             };
+            // RFC 4028 Session Timers: echo Session-Expires + Require: timer if requested
+            if let Some(se_val) = req.headers.iter().find_map(|h| match h {
+                Header::Other { name, value } if name.eq_ignore_ascii_case("Session-Expires") => {
+                    Some(value.clone())
+                }
+                _ => None,
+            }) {
+                if !headers.iter().any(|h| matches!(h, Header::Other { name, .. } if name.eq_ignore_ascii_case("Require"))) {
+                    headers.push(Header::Other {
+                        name: "Require".to_string(),
+                        value: "timer".to_string(),
+                    });
+                }
+                let _ = se_val; // preserved from cloned req.headers
+            }
+
             if !body.is_empty() {
                 headers.push(Header::ContentType("application/sdp".to_string()));
                 headers.push(Header::ContentLength(body.len() as u32));
@@ -1063,12 +1270,6 @@ impl UserAgent {
         });
 
         if let Some(auth_str) = auth_header {
-            let auth_map = auth::parse_www_authenticate(auth_str);
-            let realm = auth_map.get("realm").map(|s| s.as_str()).unwrap_or("");
-            let nonce = auth_map.get("nonce").map(|s| s.as_str()).unwrap_or("");
-            let opaque = auth_map.get("opaque").map(|s| s.as_str());
-            let algorithm = auth_map.get("algorithm").map(|s| s.as_str());
-
             let registrar_uri = match parser::uri::sip_uri(ctx.registrar.as_bytes()) {
                 Ok((_, u)) => u,
                 Err(_) => return,
@@ -1083,11 +1284,15 @@ impl UserAgent {
             };
             let dest_addr = dest_addrs[0];
 
-            let uri_str = ctx.registrar.clone(); 
-            let digest = auth::calculate_digest(&ctx.username, &ctx.password, realm, nonce, "REGISTER", &uri_str);
-
-            let auth_hdr_str = auth::generate_authorization_header(
-                &ctx.username, realm, nonce, &uri_str, &digest, opaque, algorithm
+            let uri_str = ctx.registrar.clone();
+            let cnonce = rand_id();
+            let auth_hdr_str = auth::build_auth_response_from_challenge(
+                auth_str,
+                &ctx.username,
+                &ctx.password,
+                "REGISTER",
+                &uri_str,
+                &cnonce,
             );
 
             let mut new_req = ctx.last_request.clone();
@@ -1137,16 +1342,15 @@ impl UserAgent {
 
         let (hdr_name, challenge_val) = challenge_hdr
             .ok_or_else(|| ParseError::MalformedMessage("Missing auth challenge header".into()))?;
-        let auth_map = auth::parse_www_authenticate(&challenge_val);
-        let realm = auth_map.get("realm").map(|s| s.as_str()).unwrap_or("");
-        let nonce = auth_map.get("nonce").map(|s| s.as_str()).unwrap_or("");
-        let opaque = auth_map.get("opaque").map(|s| s.as_str());
-        let algorithm = auth_map.get("algorithm").map(|s| s.as_str());
-
         let uri_str = orig_req.uri.to_string();
-        let digest = auth::calculate_digest(username, password, realm, nonce, "INVITE", &uri_str);
-        let auth_hdr_str = auth::generate_authorization_header(
-            username, realm, nonce, &uri_str, &digest, opaque, algorithm,
+        let cnonce = rand_id();
+        let auth_hdr_str = auth::build_auth_response_from_challenge(
+            &challenge_val,
+            username,
+            password,
+            "INVITE",
+            &uri_str,
+            &cnonce,
         );
 
         let mut new_req = orig_req.clone();
@@ -1487,5 +1691,94 @@ mod tests {
             }
         };
         assert!(got_cancel);
+    }
+
+    #[tokio::test]
+    async fn test_advertised_ip_never_unspecified() {
+        let (ua, _rx) = UserAgent::new("0.0.0.0:0").await.unwrap();
+        let dest: SocketAddr = "8.8.8.8:5060".parse().unwrap();
+        let adv = ua.advertised_ip_for(dest).await;
+        assert_ne!(adv, "0.0.0.0");
+
+        ua.set_public_ip("203.0.113.42".parse().unwrap()).await;
+        assert_eq!(ua.advertised_ip_for(dest).await, "203.0.113.42");
+    }
+
+    #[tokio::test]
+    async fn test_reinvite_does_not_emit_incoming_call() {
+        let (bob, mut bob_rx) = UserAgent::new("127.0.0.1:0").await.unwrap();
+        let (alice, mut alice_rx) = UserAgent::new("127.0.0.1:0").await.unwrap();
+
+        let target_uri = format!("sip:bob@127.0.0.1:{}", bob.local_addr.port());
+        alice.make_call(&target_uri, None).await.unwrap();
+
+        let cid = loop {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(2), bob_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let UserAgentEvent::IncomingCall { call_id, .. } = ev {
+                break call_id;
+            }
+        };
+        bob.answer(&cid, None).await.unwrap();
+
+        loop {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(2), alice_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(ev, UserAgentEvent::CallAnswered { .. }) {
+                break;
+            }
+        }
+
+        // Alice puts call on hold -> Bob must NOT emit another IncomingCall event
+        alice.hold_by_call_id(&cid).await.unwrap();
+        let got_dup_incoming = tokio::time::timeout(std::time::Duration::from_millis(200), async {
+            while let Some(ev) = bob_rx.recv().await {
+                if matches!(ev, UserAgentEvent::IncomingCall { .. }) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(!got_dup_incoming, "re-INVITE must not emit IncomingCall");
+    }
+
+    #[tokio::test]
+    async fn test_options_auto_replies_200_with_allow() {
+        let (bob, _bob_rx) = UserAgent::new("127.0.0.1:0").await.unwrap();
+        let probe = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let probe_addr = probe.local_addr().unwrap();
+
+        let opts_raw = format!(
+            "OPTIONS sip:bob@{} SIP/2.0\r\n\
+             Via: SIP/2.0/UDP {};branch=z9hG4bK-opt-test\r\n\
+             From: <sip:probe@{}>;tag=p1\r\n\
+             To: <sip:bob@{}>\r\n\
+             Call-ID: opt-ping-1\r\n\
+             CSeq: 1 OPTIONS\r\n\
+             Max-Forwards: 70\r\n\
+             Content-Length: 0\r\n\r\n",
+            bob.local_addr, probe_addr, probe_addr, bob.local_addr
+        );
+        probe.send_to(opts_raw.as_bytes(), bob.local_addr).await.unwrap();
+
+        let mut buf = [0u8; 2048];
+        let (n, _) = tokio::time::timeout(std::time::Duration::from_secs(2), probe.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let resp = parser::parse_response(&buf[..n]).unwrap();
+        assert_eq!(resp.status_code, 200);
+        let allow = resp.headers.iter().find_map(|h| match h {
+            Header::Other { name, value } if name.eq_ignore_ascii_case("Allow") => Some(value.as_str()),
+            _ => None,
+        });
+        assert!(allow.unwrap_or("").contains("UPDATE"));
+        assert!(allow.unwrap_or("").contains("PRACK"));
     }
 }

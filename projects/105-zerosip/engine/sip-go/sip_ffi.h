@@ -56,12 +56,27 @@ int sip_ua_send_pcm_audio(SipUserAgent* ua, const char* call_id, const int16_t* 
 /* Send an RFC 4733 DTMF digit. Returns 0 on success. */
 int sip_ua_send_dtmf(SipUserAgent* ua, const char* call_id, char digit, uint32_t duration_ms);
 
+/* Send a SIP OPTIONS keepalive/ping request. Returns 0 on success. */
+int sip_ua_send_options(SipUserAgent* ua, const char* target_uri);
+
+/* Explicitly set the public IP advertised in SDP/Via/Contact headers. Returns 0 on success. */
+int sip_ua_set_public_ip(SipUserAgent* ua, const char* ip);
+
 /* Poll for an event. Returns a heap-allocated escaped JSON string or NULL.
    Caller MUST free the returned string with sip_string_free. */
 char* sip_ua_poll_event(SipUserAgent* ua);
 
 /* Free heap string returned by sip_ffi functions. */
 void sip_string_free(char* s);
+
+/* --- Multi-IP SipEngine (Kamailio-style registrar & proxy router) --- */
+typedef struct SipEngineHandle SipEngineHandle;
+
+SipEngineHandle* sip_engine_new(void);
+void sip_engine_free(SipEngineHandle* engine);
+char* sip_engine_add_udp_listener(SipEngineHandle* engine, const char* bind_addr);
+int sip_engine_register_location(SipEngineHandle* engine, const char* aor, const char* contact_addr);
+char* sip_engine_lookup_location(SipEngineHandle* engine, const char* aor);
 
 #ifdef __cplusplus
 }

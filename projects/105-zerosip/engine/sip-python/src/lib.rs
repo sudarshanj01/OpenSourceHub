@@ -201,6 +201,38 @@ impl PyUserAgent {
         self.inner.local_addr.to_string()
     }
 
+    /// Explicitly set the public IP address advertised in SDP, Via, and Contact headers.
+    fn set_public_ip(&self, ip: &str) -> PyResult<()> {
+        let parsed: std::net::IpAddr = ip
+            .parse()
+            .map_err(|_| PyValueError::new_err(format!("Invalid IP address: {}", ip)))?;
+        let ua = Arc::clone(&self.inner);
+        self.runtime.block_on(async move { ua.set_public_ip(parsed).await });
+        Ok(())
+    }
+
+    /// Discover the public IP:port via a STUN server (e.g. "74.125.250.129:19302") and cache it for SDP.
+    fn discover_public_ip(&self, stun_server: &str) -> PyResult<String> {
+        let ua = Arc::clone(&self.inner);
+        let server = stun_server.to_string();
+        let mapped = self
+            .runtime
+            .block_on(async move { ua.discover_public_ip(&server).await })
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(mapped.to_string())
+    }
+
+    /// Send a SIP OPTIONS keepalive/ping request to a peer or trunk.
+    fn send_options(&self, target_uri: &str) -> PyResult<String> {
+        let ua = Arc::clone(&self.inner);
+        let uri = target_uri.to_string();
+        let key = self
+            .runtime
+            .block_on(async move { ua.send_options(&uri).await })
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(format!("{:?}", key))
+    }
+
     /// Place an outgoing SIP call.
     fn make_call(&self, target_uri: &str, sdp: Option<Vec<u8>>) -> PyResult<String> {
         let ua = Arc::clone(&self.inner);
@@ -405,6 +437,152 @@ impl PyUserAgent {
     }
 }
 
+/// Multi-IP SIP registrar & proxy router (Kamailio-style, zero global singletons).
+#[pyclass(name = "SipEngine")]
+pub struct PySipEngine {
+    inner: Arc<sip_core::engine::SipEngine>,
+    runtime: Arc<tokio::runtime::Runtime>,
+}
+
+#[pymethods]
+impl PySipEngine {
+    #[new]
+    fn new() -> PyResult<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let (inner, _rx) = sip_core::engine::SipEngine::new();
+        Ok(Self {
+            inner,
+            runtime: Arc::new(runtime),
+        })
+    }
+
+    fn add_udp_listener(&self, bind_addr: &str) -> PyResult<String> {
+        let eng = Arc::clone(&self.inner);
+        let addr_str = bind_addr.to_string();
+        let addr = self
+            .runtime
+            .block_on(async move { eng.add_udp_listener(&addr_str).await })
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(addr.to_string())
+    }
+
+    fn listener_addrs(&self) -> Vec<String> {
+        let eng = Arc::clone(&self.inner);
+        self.runtime
+            .block_on(async move { eng.listener_addrs().await })
+            .into_iter()
+            .map(|a| a.to_string())
+            .collect()
+    }
+
+    fn register_location(&self, aor: &str, contact_addr: &str) -> PyResult<()> {
+        let addr: std::net::SocketAddr = contact_addr
+            .parse()
+            .map_err(|_| PyValueError::new_err(format!("Invalid contact address: {}", contact_addr)))?;
+        let eng = Arc::clone(&self.inner);
+        let aor_owned = aor.to_string();
+        self.runtime
+            .block_on(async move { eng.register_location(&aor_owned, addr).await });
+        Ok(())
+    }
+
+    fn lookup_location(&self, aor: &str) -> Option<String> {
+        let eng = Arc::clone(&self.inner);
+        let aor_owned = aor.to_string();
+        self.runtime
+            .block_on(async move { eng.lookup_location(&aor_owned).await })
+            .map(|a| a.to_string())
+    }
+}
+
+/// Bidirectional symmetric RTP relay with live audio tapping for Voice AI (RTPEngine-style).
+#[pyclass(name = "MediaRelay")]
+pub struct PyMediaRelay {
+    inner: Arc<sip_core::engine::MediaRelaySession>,
+    tap_rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<sip_core::engine::RelayAudioTap>>>,
+    runtime: Arc<tokio::runtime::Runtime>,
+}
+
+#[pymethods]
+impl PyMediaRelay {
+    #[new]
+    fn new(session_id: &str, bind_ip: &str) -> PyResult<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let (tap_tx, tap_rx) = tokio::sync::mpsc::channel(256);
+        let inner = runtime
+            .block_on(sip_core::engine::MediaRelaySession::start(
+                session_id.to_string(),
+                bind_ip,
+                Some(tap_tx),
+            ))
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(Self {
+            inner,
+            tap_rx: Arc::new(tokio::sync::Mutex::new(tap_rx)),
+            runtime: Arc::new(runtime),
+        })
+    }
+
+    #[getter]
+    fn a_leg_addr(&self) -> String {
+        self.inner.a_leg_addr.to_string()
+    }
+
+    #[getter]
+    fn b_leg_addr(&self) -> String {
+        self.inner.b_leg_addr.to_string()
+    }
+
+    #[pyo3(signature = (a_peer=None, b_peer=None))]
+    fn set_peers(&self, a_peer: Option<&str>, b_peer: Option<&str>) -> PyResult<()> {
+        let a = match a_peer {
+            Some(s) => Some(s.parse().map_err(|_| PyValueError::new_err(format!("Invalid a_peer: {}", s)))?),
+            None => None,
+        };
+        let b = match b_peer {
+            Some(s) => Some(s.parse().map_err(|_| PyValueError::new_err(format!("Invalid b_peer: {}", s)))?),
+            None => None,
+        };
+        let relay = Arc::clone(&self.inner);
+        self.runtime.block_on(async move { relay.set_peers(a, b).await });
+        Ok(())
+    }
+
+    fn poll_tap_event<'py>(&self, py: Python<'py>, timeout_ms: u64) -> PyResult<Option<pyo3::Py<pyo3::types::PyDict>>> {
+        let rx_mutex = Arc::clone(&self.tap_rx);
+        let tap = self.runtime.block_on(async move {
+            let mut rx = rx_mutex.lock().await;
+            tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), rx.recv())
+                .await
+                .ok()
+                .flatten()
+        });
+        if let Some(t) = tap {
+            let dict = pyo3::types::PyDict::new_bound(py);
+            dict.set_item("session_id", t.session_id)?;
+            dict.set_item(
+                "leg",
+                match t.leg {
+                    sip_core::engine::RelayLeg::ALeg => "a",
+                    sip_core::engine::RelayLeg::BLeg => "b",
+                },
+            )?;
+            dict.set_item("payload_type", t.packet.payload_type)?;
+            dict.set_item("sequence_number", t.packet.sequence_number)?;
+            dict.set_item("payload", PyBytes::new_bound(py, &t.packet.payload))?;
+            Ok(Some(dict.unbind()))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
 /// Parse raw bytes into a `SipRequest`.
 #[pyfunction]
 fn parse_request(data: &[u8]) -> PyResult<PySipRequest> {
@@ -436,6 +614,8 @@ fn sip_python(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySipResponse>()?;
     m.add_class::<PySessionDescription>()?;
     m.add_class::<PyUserAgent>()?;
+    m.add_class::<PySipEngine>()?;
+    m.add_class::<PyMediaRelay>()?;
     m.add_function(wrap_pyfunction!(parse_request, m)?)?;
     m.add_function(wrap_pyfunction!(parse_response, m)?)?;
     m.add_function(wrap_pyfunction!(parse_sdp, m)?)?;

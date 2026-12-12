@@ -207,6 +207,28 @@ func (ua *UserAgent) SendDTMF(callID string, digit byte, durationMs uint32) erro
 	return nil
 }
 
+// SendOptions sends a SIP OPTIONS keepalive/ping request.
+func (ua *UserAgent) SendOptions(targetUri string) error {
+	cUri := C.CString(targetUri)
+	defer C.free(unsafe.Pointer(cUri))
+
+	if C.sip_ua_send_options(ua.ptr, cUri) != 0 {
+		return ErrCallFailed
+	}
+	return nil
+}
+
+// SetPublicIP explicitly sets the public IP advertised in SDP, Via, and Contact headers.
+func (ua *UserAgent) SetPublicIP(ip string) error {
+	cIP := C.CString(ip)
+	defer C.free(unsafe.Pointer(cIP))
+
+	if C.sip_ua_set_public_ip(ua.ptr, cIP) != 0 {
+		return ErrCallFailed
+	}
+	return nil
+}
+
 // PollEvent returns the next event as a JSON string, or empty string if none is ready.
 func (ua *UserAgent) PollEvent() string {
 	cJSON := C.sip_ua_poll_event(ua.ptr)
@@ -215,4 +237,65 @@ func (ua *UserAgent) PollEvent() string {
 	}
 	defer C.sip_string_free(cJSON)
 	return C.GoString(cJSON)
+}
+
+// Engine represents a multi-IP SIP registrar & proxy router (zero global singletons).
+type Engine struct {
+	ptr *C.SipEngineHandle
+}
+
+// NewEngine creates a new isolated SipEngine instance.
+func NewEngine() (*Engine, error) {
+	ptr := C.sip_engine_new()
+	if ptr == nil {
+		return nil, ErrFailedToBind
+	}
+	return &Engine{ptr: ptr}, nil
+}
+
+// Close frees the internal engine handle resources.
+func (e *Engine) Close() {
+	if e.ptr != nil {
+		C.sip_engine_free(e.ptr)
+		e.ptr = nil
+	}
+}
+
+// AddUdpListener binds an additional UDP SIP listener and returns its bound address.
+func (e *Engine) AddUdpListener(bindAddr string) (string, error) {
+	cAddr := C.CString(bindAddr)
+	defer C.free(unsafe.Pointer(cAddr))
+
+	cBound := C.sip_engine_add_udp_listener(e.ptr, cAddr)
+	if cBound == nil {
+		return "", ErrFailedToBind
+	}
+	defer C.sip_string_free(cBound)
+	return C.GoString(cBound), nil
+}
+
+// RegisterLocation registers an AoR -> contact address mapping.
+func (e *Engine) RegisterLocation(aor, contactAddr string) error {
+	cAor := C.CString(aor)
+	defer C.free(unsafe.Pointer(cAor))
+	cContact := C.CString(contactAddr)
+	defer C.free(unsafe.Pointer(cContact))
+
+	if C.sip_engine_register_location(e.ptr, cAor, cContact) != 0 {
+		return ErrCallFailed
+	}
+	return nil
+}
+
+// LookupLocation returns the registered contact address for an AoR, or "" if not found.
+func (e *Engine) LookupLocation(aor string) string {
+	cAor := C.CString(aor)
+	defer C.free(unsafe.Pointer(cAor))
+
+	cFound := C.sip_engine_lookup_location(e.ptr, cAor)
+	if cFound == nil {
+		return ""
+	}
+	defer C.sip_string_free(cFound)
+	return C.GoString(cFound)
 }

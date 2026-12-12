@@ -140,6 +140,36 @@ impl NodeUserAgent {
     }
 
     #[napi]
+    pub fn set_public_ip(&self, ip: String) -> Result<()> {
+        let parsed: std::net::IpAddr = ip
+            .parse()
+            .map_err(|_| Error::from_reason(format!("Invalid IP address: {}", ip)))?;
+        let ua = Arc::clone(&self.inner);
+        self.runtime.block_on(async move { ua.set_public_ip(parsed).await });
+        Ok(())
+    }
+
+    #[napi]
+    pub fn discover_public_ip(&self, stun_server: String) -> Result<String> {
+        let ua = Arc::clone(&self.inner);
+        let mapped = self
+            .runtime
+            .block_on(async move { ua.discover_public_ip(&stun_server).await })
+            .map_err(|e| Error::from_reason(e.to_string()))?;
+        Ok(mapped.to_string())
+    }
+
+    #[napi]
+    pub fn send_options(&self, target_uri: String) -> Result<String> {
+        let ua = Arc::clone(&self.inner);
+        let key = self
+            .runtime
+            .block_on(async move { ua.send_options(&target_uri).await })
+            .map_err(|e| Error::from_reason(e.to_string()))?;
+        Ok(format!("{:?}", key))
+    }
+
+    #[napi]
     pub fn make_call(&self, target_uri: String, sdp: Option<Buffer>) -> Result<String> {
         let ua = Arc::clone(&self.inner);
         let sdp_vec = sdp.map(|b| b.to_vec());
@@ -348,4 +378,146 @@ pub fn parse_sdp(data: Buffer) -> Result<JsSessionDescription> {
     sip_core::sdp::parse_sdp(data.as_ref())
         .map(|inner| JsSessionDescription { inner })
         .map_err(|e| Error::from_reason(e.to_string()))
+}
+
+/// Multi-IP SIP registrar & proxy router (Kamailio-style, zero global singletons).
+#[napi]
+pub struct NodeSipEngine {
+    inner: Arc<sip_core::engine::SipEngine>,
+    runtime: Arc<tokio::runtime::Runtime>,
+}
+
+#[napi]
+impl NodeSipEngine {
+    #[napi(constructor)]
+    pub fn new() -> Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| Error::from_reason(e.to_string()))?;
+        let (inner, _rx) = sip_core::engine::SipEngine::new();
+        Ok(Self {
+            inner,
+            runtime: Arc::new(runtime),
+        })
+    }
+
+    #[napi]
+    pub fn add_udp_listener(&self, bind_addr: String) -> Result<String> {
+        let eng = Arc::clone(&self.inner);
+        let addr = self
+            .runtime
+            .block_on(async move { eng.add_udp_listener(&bind_addr).await })
+            .map_err(|e| Error::from_reason(e.to_string()))?;
+        Ok(addr.to_string())
+    }
+
+    #[napi]
+    pub fn listener_addrs(&self) -> Vec<String> {
+        let eng = Arc::clone(&self.inner);
+        self.runtime
+            .block_on(async move { eng.listener_addrs().await })
+            .into_iter()
+            .map(|a| a.to_string())
+            .collect()
+    }
+
+    #[napi]
+    pub fn register_location(&self, aor: String, contact_addr: String) -> Result<()> {
+        let addr: std::net::SocketAddr = contact_addr
+            .parse()
+            .map_err(|_| Error::from_reason(format!("Invalid contact address: {}", contact_addr)))?;
+        let eng = Arc::clone(&self.inner);
+        self.runtime
+            .block_on(async move { eng.register_location(&aor, addr).await });
+        Ok(())
+    }
+
+    #[napi]
+    pub fn lookup_location(&self, aor: String) -> Option<String> {
+        let eng = Arc::clone(&self.inner);
+        self.runtime
+            .block_on(async move { eng.lookup_location(&aor).await })
+            .map(|a| a.to_string())
+    }
+}
+
+/// Bidirectional symmetric RTP relay with live audio tapping for Voice AI (RTPEngine-style).
+#[napi]
+pub struct NodeMediaRelay {
+    inner: Arc<sip_core::engine::MediaRelaySession>,
+    tap_rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<sip_core::engine::RelayAudioTap>>>,
+    runtime: Arc<tokio::runtime::Runtime>,
+}
+
+#[napi]
+impl NodeMediaRelay {
+    #[napi(constructor)]
+    pub fn new(session_id: String, bind_ip: String) -> Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| Error::from_reason(e.to_string()))?;
+        let (tap_tx, tap_rx) = tokio::sync::mpsc::channel(256);
+        let inner = runtime
+            .block_on(sip_core::engine::MediaRelaySession::start(
+                session_id,
+                &bind_ip,
+                Some(tap_tx),
+            ))
+            .map_err(|e| Error::from_reason(e.to_string()))?;
+        Ok(Self {
+            inner,
+            tap_rx: Arc::new(tokio::sync::Mutex::new(tap_rx)),
+            runtime: Arc::new(runtime),
+        })
+    }
+
+    #[napi(getter)]
+    pub fn a_leg_addr(&self) -> String {
+        self.inner.a_leg_addr.to_string()
+    }
+
+    #[napi(getter)]
+    pub fn b_leg_addr(&self) -> String {
+        self.inner.b_leg_addr.to_string()
+    }
+
+    #[napi]
+    pub fn set_peers(&self, a_peer: Option<String>, b_peer: Option<String>) -> Result<()> {
+        let a = match a_peer {
+            Some(s) => Some(s.parse().map_err(|_| Error::from_reason(format!("Invalid a_peer: {}", s)))?),
+            None => None,
+        };
+        let b = match b_peer {
+            Some(s) => Some(s.parse().map_err(|_| Error::from_reason(format!("Invalid b_peer: {}", s)))?),
+            None => None,
+        };
+        let relay = Arc::clone(&self.inner);
+        self.runtime.block_on(async move { relay.set_peers(a, b).await });
+        Ok(())
+    }
+
+    #[napi]
+    pub fn poll_tap_event(&self, env: Env) -> Result<Option<napi::JsObject>> {
+        let mut rx = self.runtime.block_on(self.tap_rx.lock());
+        if let Ok(tap) = rx.try_recv() {
+            let mut obj = env.create_object()?;
+            obj.set_named_property("sessionId", tap.session_id)?;
+            obj.set_named_property(
+                "leg",
+                match tap.leg {
+                    sip_core::engine::RelayLeg::ALeg => "a",
+                    sip_core::engine::RelayLeg::BLeg => "b",
+                },
+            )?;
+            obj.set_named_property("payloadType", tap.packet.payload_type as u32)?;
+            obj.set_named_property("sequenceNumber", tap.packet.sequence_number as u32)?;
+            let buf = env.create_buffer_with_data(tap.packet.payload)?.into_raw();
+            obj.set_named_property("payload", buf)?;
+            Ok(Some(obj))
+        } else {
+            Ok(None)
+        }
+    }
 }

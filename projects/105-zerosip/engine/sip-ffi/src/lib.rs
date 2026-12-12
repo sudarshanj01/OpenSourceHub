@@ -445,6 +445,145 @@ pub unsafe extern "C" fn sip_ua_send_dtmf(
     if res.is_ok() { 0 } else { -1 }
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn sip_ua_send_options(
+    ua: *mut SipUserAgent,
+    target_uri: *const c_char,
+) -> i32 {
+    if ua.is_null() || target_uri.is_null() {
+        return -1;
+    }
+    let handle = &*ua;
+    let target_str = match CStr::from_ptr(target_uri).to_str() {
+        Ok(s) => s.to_string(),
+        Err(_) => return -1,
+    };
+    let inner = Arc::clone(&handle.inner);
+    let res = handle.runtime.block_on(async move { inner.send_options(&target_str).await });
+    if res.is_ok() { 0 } else { -1 }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sip_ua_set_public_ip(
+    ua: *mut SipUserAgent,
+    ip: *const c_char,
+) -> i32 {
+    if ua.is_null() || ip.is_null() {
+        return -1;
+    }
+    let handle = &*ua;
+    let ip_str = match CStr::from_ptr(ip).to_str() {
+        Ok(s) => s,
+        Err(_) => return -1,
+    };
+    let parsed: std::net::IpAddr = match ip_str.parse() {
+        Ok(addr) => addr,
+        Err(_) => return -1,
+    };
+    let inner = Arc::clone(&handle.inner);
+    handle.runtime.block_on(async move { inner.set_public_ip(parsed).await });
+    0
+}
+
+/// Opaque handle to a multi-IP `SipEngine` (Kamailio-style registrar & proxy router).
+pub struct SipEngineHandle {
+    inner: Arc<sip_core::engine::SipEngine>,
+    runtime: Arc<tokio::runtime::Runtime>,
+}
+
+#[no_mangle]
+pub extern "C" fn sip_engine_new() -> *mut SipEngineHandle {
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let (inner, _rx) = sip_core::engine::SipEngine::new();
+    Box::into_raw(Box::new(SipEngineHandle {
+        inner,
+        runtime: Arc::new(runtime),
+    }))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sip_engine_free(engine: *mut SipEngineHandle) {
+    if !engine.is_null() {
+        drop(Box::from_raw(engine));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sip_engine_add_udp_listener(
+    engine: *mut SipEngineHandle,
+    bind_addr: *const c_char,
+) -> *mut c_char {
+    if engine.is_null() || bind_addr.is_null() {
+        return std::ptr::null_mut();
+    }
+    let handle = &*engine;
+    let addr_str = match CStr::from_ptr(bind_addr).to_str() {
+        Ok(s) => s.to_string(),
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let inner = Arc::clone(&handle.inner);
+    match handle.runtime.block_on(async move { inner.add_udp_listener(&addr_str).await }) {
+        Ok(addr) => match CString::new(addr.to_string()) {
+            Ok(cs) => cs.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        },
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sip_engine_register_location(
+    engine: *mut SipEngineHandle,
+    aor: *const c_char,
+    contact_addr: *const c_char,
+) -> i32 {
+    if engine.is_null() || aor.is_null() || contact_addr.is_null() {
+        return -1;
+    }
+    let handle = &*engine;
+    let aor_str = match CStr::from_ptr(aor).to_str() {
+        Ok(s) => s.to_string(),
+        Err(_) => return -1,
+    };
+    let contact_str = match CStr::from_ptr(contact_addr).to_str() {
+        Ok(s) => s,
+        Err(_) => return -1,
+    };
+    let parsed: std::net::SocketAddr = match contact_str.parse() {
+        Ok(a) => a,
+        Err(_) => return -1,
+    };
+    let inner = Arc::clone(&handle.inner);
+    handle.runtime.block_on(async move { inner.register_location(&aor_str, parsed).await });
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sip_engine_lookup_location(
+    engine: *mut SipEngineHandle,
+    aor: *const c_char,
+) -> *mut c_char {
+    if engine.is_null() || aor.is_null() {
+        return std::ptr::null_mut();
+    }
+    let handle = &*engine;
+    let aor_str = match CStr::from_ptr(aor).to_str() {
+        Ok(s) => s.to_string(),
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let inner = Arc::clone(&handle.inner);
+    match handle.runtime.block_on(async move { inner.lookup_location(&aor_str).await }) {
+        Some(addr) => match CString::new(addr.to_string()) {
+            Ok(cs) => cs.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        },
+        None => std::ptr::null_mut(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -492,6 +631,29 @@ mod tests {
             assert_eq!(sip_ua_transfer(ua, cid.as_ptr(), target.as_ptr()), 0);
             assert_eq!(sip_ua_send_dtmf(ua, cid.as_ptr(), b'5' as c_char, 160), -1); // no media session yet
             sip_ua_free(ua);
+        }
+    }
+
+    #[test]
+    fn test_c_abi_sip_engine_lifecycle() {
+        let bind = CString::new("127.0.0.1:0").unwrap();
+        let aor = CString::new("sip:alice@zerosip.local").unwrap();
+        let contact = CString::new("127.0.0.1:5099").unwrap();
+        unsafe {
+            let eng = sip_engine_new();
+            assert!(!eng.is_null());
+
+            let bound = sip_engine_add_udp_listener(eng, bind.as_ptr());
+            assert!(!bound.is_null());
+            sip_string_free(bound);
+
+            assert_eq!(sip_engine_register_location(eng, aor.as_ptr(), contact.as_ptr()), 0);
+            let found = sip_engine_lookup_location(eng, aor.as_ptr());
+            assert!(!found.is_null());
+            assert_eq!(CStr::from_ptr(found).to_str().unwrap(), "127.0.0.1:5099");
+            sip_string_free(found);
+
+            sip_engine_free(eng);
         }
     }
 }
