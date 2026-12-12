@@ -26,7 +26,7 @@ npm install zerosip
 
 ### Go
 ```bash
-go get github.com/sudarshanj01/OpenSourceHub/projects/105-zerosip/engine/sip-go@v1.0.0
+go get github.com/sudarshanj01/OpenSourceHub/projects/105-zerosip/engine/sip-go@v1.0.1
 ```
 
 ---

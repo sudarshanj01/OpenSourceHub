@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "zerosip"
-version = "1.0.0"
+version = "1.0.1"
 description = "Zero-C-compiler pure-Rust SIP, SDP, RTP & Voice AI media engine for Python"
 readme = "../README.md"
 license = { text = "MIT OR Apache-2.0" }
