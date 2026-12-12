@@ -343,6 +343,16 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Returns `true` if an SDP offer/answer negotiates DTLS-SRTP (`UDP/TLS/RTP/SAVPF` or `a=fingerprint:`).
+pub fn is_dtls_srtp_sdp(sdp: &str) -> bool {
+    sdp.contains("UDP/TLS/RTP/SAVP") || sdp.contains("a=fingerprint:")
+}
+
+/// Format an RFC 4572 / RFC 5764 SHA-256 fingerprint SDP attribute value.
+pub fn format_dtls_fingerprint_attr(sha256_colon_hex: &str) -> String {
+    format!("sha-256 {}", sha256_colon_hex.trim().to_ascii_uppercase())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

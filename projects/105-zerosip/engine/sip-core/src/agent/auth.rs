@@ -110,6 +110,14 @@ pub fn parse_www_authenticate(header: &str) -> HashMap<String, String> {
     map
 }
 
+/// Returns `true` if a `WWW-Authenticate` / `Proxy-Authenticate` challenge indicates `stale=true`.
+pub fn is_stale_nonce(challenge_str: &str) -> bool {
+    parse_www_authenticate(challenge_str)
+        .get("stale")
+        .map(|v| v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
 /// Build a full `Authorization` / `Proxy-Authorization` header value from a challenge map,
 /// automatically handling `qop="auth"` when offered by the SIP server.
 pub fn build_auth_response_from_challenge(
