@@ -233,6 +233,18 @@ impl PyUserAgent {
         Ok(format!("{:?}", key))
     }
 
+    /// Send a SIP MESSAGE (RFC 3428) instant message / SMS to a peer.
+    fn send_message(&self, target_uri: &str, text: &str) -> PyResult<String> {
+        let ua = Arc::clone(&self.inner);
+        let uri = target_uri.to_string();
+        let body = text.to_string();
+        let key = self
+            .runtime
+            .block_on(async move { ua.send_message(&uri, &body).await })
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(format!("{:?}", key))
+    }
+
     /// Place an outgoing SIP call.
     fn make_call(&self, target_uri: &str, sdp: Option<Vec<u8>>) -> PyResult<String> {
         let ua = Arc::clone(&self.inner);
@@ -428,6 +440,12 @@ impl PyUserAgent {
                     dict.set_item("sequence_number", sequence_number)?;
                     dict.set_item("timestamp", timestamp)?;
                     dict.set_item("payload", PyBytes::new_bound(py, &payload))?;
+                }
+                UserAgentEvent::MessageReceived { from, to, body } => {
+                    dict.set_item("type", "MessageReceived")?;
+                    dict.set_item("from", from)?;
+                    dict.set_item("to", to)?;
+                    dict.set_item("body", body)?;
                 }
             }
             Ok(Some(dict.unbind()))

@@ -367,6 +367,58 @@ impl Dialog {
         }
     }
 
+    /// Construct an attended-transfer REFER request with an RFC 3891 `Replaces` parameter.
+    pub fn create_attended_refer(
+        &mut self,
+        target_uri: &str,
+        replace_call_id: &str,
+        to_tag: &str,
+        from_tag: &str,
+    ) -> SipRequest {
+        self.local_seq += 1;
+        let refer_to = format!(
+            "<{}?Replaces={}%3Bto-tag%3D{}%3Bfrom-tag%3D{}>",
+            target_uri, replace_call_id, to_tag, from_tag
+        );
+        let mut headers = vec![
+            Header::Via(ViaHeader {
+                protocol: "SIP/2.0".to_string(),
+                transport: self.preferred_transport(),
+                host: "127.0.0.1".to_string(),
+                port: None,
+                branch: Some(format!("z9hG4bK-aref-{}", self.local_seq)),
+                parameters: vec![],
+            }),
+            Header::From(NameAddr {
+                display_name: None,
+                uri: self.local_uri.clone(),
+                tag: Some(self.id.local_tag.clone()),
+                parameters: vec![("tag".to_string(), Some(self.id.local_tag.clone()))],
+            }),
+            Header::To(NameAddr {
+                display_name: None,
+                uri: self.remote_uri.clone(),
+                tag: Some(self.id.remote_tag.clone()),
+                parameters: vec![("tag".to_string(), Some(self.id.remote_tag.clone()))],
+            }),
+            Header::CallId(self.id.call_id.clone()),
+            Header::CSeq(CSeqHeader {
+                sequence: self.local_seq,
+                method: Method::Extension("REFER".to_string()),
+            }),
+            Header::MaxForwards(70),
+            Header::Other { name: "Refer-To".to_string(), value: refer_to },
+        ];
+        headers.extend(self.route_headers());
+        SipRequest {
+            method: Method::Extension("REFER".to_string()),
+            uri: self.remote_target.clone(),
+            version: SipVersion::two_dot_zero(),
+            headers,
+            body: vec![],
+        }
+    }
+
     /// Construct a BYE request to terminate this dialog.
     pub fn create_bye(&mut self) -> SipRequest {
         self.local_seq += 1;
@@ -549,5 +601,20 @@ Content-Length: 0\r\n\
         assert_eq!(dialog.preferred_transport(), Transport::Tls);
         let bye_tls = dialog.create_bye();
         assert!(matches!(bye_tls.headers[0], Header::Via(ref v) if v.transport == Transport::Tls));
+    }
+
+    #[test]
+    fn test_attended_refer_includes_replaces() {
+        let (req, resp) = sample_invite_and_response();
+        let mut dialog = Dialog::from_client_response(&req, &resp).unwrap();
+        let refer = dialog.create_attended_refer("sip:carol@biloxi.com", "call-99", "t2", "f1");
+        let refer_to = refer.headers.iter().find_map(|h| match h {
+            Header::Other { name, value } if name == "Refer-To" => Some(value.as_str()),
+            _ => None,
+        });
+        assert_eq!(
+            refer_to,
+            Some("<sip:carol@biloxi.com?Replaces=call-99%3Bto-tag%3Dt2%3Bfrom-tag%3Df1>")
+        );
     }
 }

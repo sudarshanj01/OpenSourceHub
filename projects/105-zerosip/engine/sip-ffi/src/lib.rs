@@ -256,6 +256,14 @@ pub unsafe extern "C" fn sip_ua_poll_event(ua: *mut SipUserAgent) -> *mut c_char
                     payload.len()
                 )
             }
+            UserAgentEvent::MessageReceived { from, to, body } => {
+                format!(
+                    r#"{{"type":"MessageReceived","from":"{}","to":"{}","body":"{}"}}"#,
+                    escape_json(&from),
+                    escape_json(&to),
+                    escape_json(&body)
+                )
+            }
         };
         let sanitized = json_str.replace('\0', "");
         match CString::new(sanitized) {

@@ -38,6 +38,7 @@ export type SipUserAgentEvent =
   | { type: 'Registered'; aor: string }
   | { type: 'RegistrationFailed'; aor: string; code: number; reason: string }
   | { type: 'AudioFrame'; callId: string; payloadType: number; sequenceNumber: number; timestamp: number; payload: Buffer }
+  | { type: 'MessageReceived'; from: string; to: string; body: string }
 
 /** UserAgent engine for Node.js (zero C compiler, pure-Rust core). */
 export declare class NodeUserAgent {
@@ -46,6 +47,7 @@ export declare class NodeUserAgent {
   setPublicIp(ip: string): void
   discoverPublicIp(stunServer: string): string
   sendOptions(targetUri: string): string
+  sendMessage(targetUri: string, text: string): string
   makeCall(targetUri: string, sdp?: Buffer | undefined | null): string
   makeCallWithAuth(
     targetUri: string,

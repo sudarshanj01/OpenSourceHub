@@ -170,6 +170,16 @@ impl NodeUserAgent {
     }
 
     #[napi]
+    pub fn send_message(&self, target_uri: String, text: String) -> Result<String> {
+        let ua = Arc::clone(&self.inner);
+        let key = self
+            .runtime
+            .block_on(async move { ua.send_message(&target_uri, &text).await })
+            .map_err(|e| Error::from_reason(e.to_string()))?;
+        Ok(format!("{:?}", key))
+    }
+
+    #[napi]
     pub fn make_call(&self, target_uri: String, sdp: Option<Buffer>) -> Result<String> {
         let ua = Arc::clone(&self.inner);
         let sdp_vec = sdp.map(|b| b.to_vec());
@@ -350,6 +360,12 @@ impl NodeUserAgent {
                     obj.set_named_property("timestamp", timestamp)?;
                     let buf = env.create_buffer_with_data(payload)?.into_raw();
                     obj.set_named_property("payload", buf)?;
+                }
+                UserAgentEvent::MessageReceived { from, to, body } => {
+                    obj.set_named_property("type", "MessageReceived")?;
+                    obj.set_named_property("from", from)?;
+                    obj.set_named_property("to", to)?;
+                    obj.set_named_property("body", body)?;
                 }
             }
             Ok(Some(obj))

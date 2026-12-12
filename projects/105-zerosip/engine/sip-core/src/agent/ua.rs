@@ -60,6 +60,12 @@ pub enum UserAgentEvent {
         timestamp: u32,
         payload: Vec<u8>,
     },
+    /// Incoming SIP MESSAGE (RFC 3428 instant message / SMS)
+    MessageReceived {
+        from: String,
+        to: String,
+        body: String,
+    },
 }
 
 /// Active RTP media state bound to a call.
@@ -216,6 +222,78 @@ impl UserAgent {
             }
         }
         "127.0.0.1".to_string()
+    }
+
+    /// Send a SIP MESSAGE (RFC 3428) instant message / SMS to a peer.
+    pub async fn send_message(&self, target_uri_str: &str, text: &str) -> Result<TransactionKey, ParseError> {
+        let target_uri = parser::uri::sip_uri(target_uri_str.as_bytes())
+            .map_err(|_| ParseError::MalformedMessage("Invalid MESSAGE target SIP URI".into()))?
+            .1;
+        let dest_addrs = self
+            .dns_resolver
+            .resolve_sip_target(&target_uri.host, target_uri.port, target_uri.scheme.clone(), None)
+            .await
+            .map_err(ParseError::MalformedMessage)?;
+        let dest_addr = dest_addrs
+            .into_iter()
+            .next()
+            .ok_or_else(|| ParseError::MalformedMessage(format!("No resolved addresses for {}", target_uri.host)))?;
+
+        let adv_ip = self.advertised_ip_for(dest_addr).await;
+        let call_id = format!("msg-{}", rand_id());
+        let local_tag = format!("tag-{}", rand_id());
+        let branch_id = format!("z9hG4bK-{}", rand_id());
+        let body = text.as_bytes().to_vec();
+
+        let req = SipRequest {
+            method: Method::Extension("MESSAGE".to_string()),
+            uri: target_uri.clone(),
+            version: SipVersion::two_dot_zero(),
+            headers: vec![
+                Header::Via(ViaHeader {
+                    protocol: "SIP/2.0".to_string(),
+                    transport: Transport::Udp,
+                    host: adv_ip.clone(),
+                    port: Some(self.local_addr.port()),
+                    branch: Some(branch_id.clone()),
+                    parameters: vec![("branch".to_string(), Some(branch_id)), ("rport".to_string(), None)],
+                }),
+                Header::From(NameAddr {
+                    display_name: None,
+                    uri: SipUri {
+                        scheme: Scheme::Sip,
+                        user: Some("agent".to_string()),
+                        password: None,
+                        host: adv_ip,
+                        port: Some(self.local_addr.port()),
+                        parameters: vec![],
+                        headers: vec![],
+                    },
+                    tag: Some(local_tag.clone()),
+                    parameters: vec![("tag".to_string(), Some(local_tag))],
+                }),
+                Header::To(NameAddr {
+                    display_name: None,
+                    uri: target_uri,
+                    tag: None,
+                    parameters: vec![],
+                }),
+                Header::CallId(call_id),
+                Header::CSeq(CSeqHeader {
+                    sequence: 1,
+                    method: Method::Extension("MESSAGE".to_string()),
+                }),
+                Header::MaxForwards(70),
+                Header::ContentType("text/plain".to_string()),
+                Header::ContentLength(body.len() as u32),
+            ],
+            body,
+        };
+
+        self.transaction_manager
+            .send_request(req, dest_addr)
+            .await
+            .map_err(|e| ParseError::MalformedMessage(e.to_string()))
     }
 
     /// Send a SIP OPTIONS ping/keepalive request to a peer or trunk.
@@ -1049,7 +1127,36 @@ impl UserAgent {
                     };
                     let _ = self.transaction_manager.send_response(&key, ok_resp).await;
                 } else if let Method::Extension(m) = &request.method {
-                    if m == "NOTIFY" || m == "UPDATE" || m == "PRACK" {
+                    if m == "MESSAGE" {
+                        let from = request
+                            .headers
+                            .iter()
+                            .find_map(|h| match h {
+                                Header::From(f) => Some(f.uri.to_string()),
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| source.to_string());
+                        let to = request
+                            .headers
+                            .iter()
+                            .find_map(|h| match h {
+                                Header::To(t) => Some(t.uri.to_string()),
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+                        let body = String::from_utf8_lossy(&request.body).to_string();
+                        let _ = event_tx
+                            .send(UserAgentEvent::MessageReceived { from, to, body })
+                            .await;
+                        let ok_resp = SipResponse {
+                            version: SipVersion::two_dot_zero(),
+                            status_code: 200,
+                            reason_phrase: "OK".to_string(),
+                            headers: request.headers.clone(),
+                            body: vec![],
+                        };
+                        let _ = self.transaction_manager.send_response(&key, ok_resp).await;
+                    } else if m == "NOTIFY" || m == "UPDATE" || m == "PRACK" || m == "SUBSCRIBE" {
                         let ok_resp = SipResponse {
                             version: SipVersion::two_dot_zero(),
                             status_code: 200,
@@ -1809,5 +1916,25 @@ mod tests {
         });
         assert!(allow.unwrap_or("").contains("UPDATE"));
         assert!(allow.unwrap_or("").contains("PRACK"));
+    }
+
+    #[tokio::test]
+    async fn test_send_and_receive_sip_message() {
+        let (bob, mut bob_rx) = UserAgent::new("127.0.0.1:0").await.unwrap();
+        let (alice, _alice_rx) = UserAgent::new("127.0.0.1:0").await.unwrap();
+
+        let target = format!("sip:bob@{}", bob.local_addr);
+        alice.send_message(&target, "Hello from ZeroSIP!").await.unwrap();
+
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(2), bob_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match ev {
+            UserAgentEvent::MessageReceived { body, .. } => {
+                assert_eq!(body, "Hello from ZeroSIP!");
+            }
+            other => panic!("expected MessageReceived, got {:?}", other),
+        }
     }
 }

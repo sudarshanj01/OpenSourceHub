@@ -115,6 +115,46 @@ pub fn transcode_g711_payload(payload: &[u8], from_pt: u8, to_pt: u8) -> Vec<u8>
     }
 }
 
+/// Supported codec descriptors for SDP offer/answer negotiation (zero C deps).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodecKind {
+    Pcmu,
+    Pcma,
+    G722,
+    Opus,
+    TelephoneEvent,
+}
+
+impl CodecKind {
+    pub fn from_encoding_name(name: &str) -> Option<Self> {
+        match name.to_ascii_uppercase().as_str() {
+            "PCMU" => Some(CodecKind::Pcmu),
+            "PCMA" => Some(CodecKind::Pcma),
+            "G722" => Some(CodecKind::G722),
+            "OPUS" => Some(CodecKind::Opus),
+            "TELEPHONE-EVENT" => Some(CodecKind::TelephoneEvent),
+            _ => None,
+        }
+    }
+
+    pub fn rtp_clock_rate(&self) -> u32 {
+        match self {
+            CodecKind::Pcmu | CodecKind::Pcma | CodecKind::G722 | CodecKind::TelephoneEvent => 8000,
+            CodecKind::Opus => 48000,
+        }
+    }
+
+    pub fn default_payload_type(&self) -> u8 {
+        match self {
+            CodecKind::Pcmu => 0,
+            CodecKind::Pcma => 8,
+            CodecKind::G722 => 9,
+            CodecKind::TelephoneEvent => 101,
+            CodecKind::Opus => 111,
+        }
+    }
+}
+
 /// Resample 16-bit signed mono PCM audio between sample rates (e.g. 8000 <-> 16000 / 24000 / 48000 Hz)
 /// using linear interpolation for low-latency Voice AI streaming.
 pub fn resample_pcm16(samples: &[i16], from_rate: u32, to_rate: u32) -> Vec<i16> {
