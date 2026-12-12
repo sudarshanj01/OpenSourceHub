@@ -1,4 +1,4 @@
-name: ZeroSIP Release (PyPI & npm Trusted Publishing)
+name: ZeroSIP Release (PyPI, npm, Go & C FFI)
 
 on:
   push:
@@ -95,3 +95,45 @@ jobs:
       - name: Publish to npm via OIDC Trusted Publishing
         working-directory: projects/105-zerosip/engine/sip-node
         run: npm publish --provenance --access public
+
+  build-ffi:
+    needs: test-core
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            lib: libsip_ffi.so
+          - os: macos-latest
+            lib: libsip_ffi.dylib
+          - os: windows-latest
+            lib: sip_ffi.dll
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build sip-ffi shared library
+        working-directory: projects/105-zerosip/engine
+        run: cargo build --release -p sip-ffi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffi-${{ matrix.os }}
+          path: |
+            projects/105-zerosip/engine/target/release/${{ matrix.lib }}
+            projects/105-zerosip/engine/sip-ffi/sip_ffi.h
+
+  publish-github-release:
+    needs: [build-python-wheels, build-node-addons, build-ffi]
+    if: startsWith(github.ref, 'refs/tags/zerosip-v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Publish GitHub Release with prebuilt binaries
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

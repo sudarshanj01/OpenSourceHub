@@ -1,8 +1,10 @@
 package sip
 
 /*
-#cgo CFLAGS: -I${SRCDIR}/../sip-ffi
-#cgo LDFLAGS: -L${SRCDIR}/../target/debug -lsip_ffi -lpthread -ldl
+#cgo CFLAGS: -I${SRCDIR}
+#cgo linux LDFLAGS: -lsip_ffi -lpthread -ldl -lm
+#cgo darwin LDFLAGS: -lsip_ffi -lpthread -ldl -lm
+#cgo windows LDFLAGS: -lsip_ffi
 #include "sip_ffi.h"
 #include <stdlib.h>
 */
