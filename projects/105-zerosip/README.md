@@ -12,7 +12,7 @@ Pure-Rust, zero-C-compiler SIP, SDP, RTP, Voice AI, and scalable Proxy/Media eng
 | :--- | :--- | :--- |
 | **Node.js / TS** | `npm install zerosip` | [npmjs.com/package/zerosip](https://www.npmjs.com/package/zerosip) |
 | **Python** | `pip install zerosip` | [pypi.org/project/zerosip](https://pypi.org/project/zerosip/) |
-| **Go** | `go get github.com/sudarshanj01/OpenSourceHub/projects/105-zerosip/engine/sip-go@v0.2.3` | [`engine/sip-go/README.md`](engine/sip-go/README.md) |
+| **Go** | `go get github.com/sudarshanj01/OpenSourceHub/projects/105-zerosip/engine/sip-go@v1.0.0` | [`engine/sip-go/README.md`](engine/sip-go/README.md) |
 | **Java / C / C++ / Zig** | Download `libsip_ffi.{so,dylib,dll}` + `sip_ffi.h` | [GitHub Releases](https://github.com/sudarshanj01/OpenSourceHub/releases) · [`engine/sip-ffi/README.md`](engine/sip-ffi/README.md) |
 
 ---
@@ -49,4 +49,4 @@ cargo test -p sip-core-2026 --test live_carrier -- --ignored --nocapture
 ZeroSIP is open source under **MIT OR Apache-2.0**.  
 Senior SIP/RTP engineers and contributors are welcome to take control or ownership of this project — please submit all changes via **Pull Request (PR)**.
 
-See [`docs/index.html`](docs/index.html) for full docs, [`agent.md`](agent.md) for project context, and [`agent/decisions/`](agent/decisions/) for all architectural decisions (`001`–`014`).
+See [`docs/index.html`](docs/index.html) for full docs, [`agent.md`](agent.md) for project context, and [`.agents/decisions/`](.agents/decisions/) for all architectural decisions (`001`–`014`).

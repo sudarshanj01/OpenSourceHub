@@ -14,7 +14,7 @@ Grab the binary for your OS from the latest [GitHub Release](https://github.com/
 
 ### 2. Install the Go module
 ```bash
-go get github.com/sudarshanj01/OpenSourceHub/projects/105-zerosip/engine/sip-go@v0.2.2
+go get github.com/sudarshanj01/OpenSourceHub/projects/105-zerosip/engine/sip-go@v1.0.0
 ```
 
 ---

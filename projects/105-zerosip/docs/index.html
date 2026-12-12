@@ -212,7 +212,7 @@
         <tbody>
           <tr><td><strong>Node.js / TypeScript</strong></td><td><code>npm install zerosip</code></td><td><a href="https://www.npmjs.com/package/zerosip" style="color:#a5b4fc">npmjs.com/package/zerosip</a></td></tr>
           <tr><td><strong>Python</strong></td><td><code>pip install zerosip</code></td><td><a href="https://pypi.org/project/zerosip/" style="color:#a5b4fc">pypi.org/project/zerosip</a></td></tr>
-          <tr><td><strong>Go</strong></td><td><code>go get github.com/sudarshanj01/OpenSourceHub/projects/105-zerosip/engine/sip-go@v0.2.3</code></td><td>Requires <code>libsip_ffi.{so,dylib,dll}</code> from GitHub Releases</td></tr>
+          <tr><td><strong>Go</strong></td><td><code>go get github.com/sudarshanj01/OpenSourceHub/projects/105-zerosip/engine/sip-go@v1.0.0</code></td><td>Requires <code>libsip_ffi.{so,dylib,dll}</code> from GitHub Releases</td></tr>
           <tr><td><strong>Java / C / C++ / Zig</strong></td><td>Download <code>libsip_ffi.{so,dylib,dll}</code> + <code>sip_ffi.h</code></td><td><a href="https://github.com/sudarshanj01/OpenSourceHub/releases" style="color:#a5b4fc">GitHub Releases</a></td></tr>
         </tbody>
       </table>
@@ -371,7 +371,7 @@ cargo test -p sip-core-2026 --test live_carrier -- --ignored --nocapture</code><
 
     <section id="decisions">
       <h2>Architecture Decision Log</h2>
-      <p>Every architectural decision and root-cause bug fix is documented under <code>agent/decisions/001..014</code> in the repository, including:</p>
+      <p>Every architectural decision and root-cause bug fix is documented under <code>.agents/decisions/001..014</code> in the repository, including:</p>
       <ul>
         <li><code>001</code> JitterBuffer <code>u16</code> wrap-around fix, PLC &amp; telemetry</li>
         <li><code>002</code> Digest <code>qop="auth"</code>, <code>OPTIONS</code>, <code>UPDATE</code>, <code>PRACK</code> &amp; Session Timers</li>
