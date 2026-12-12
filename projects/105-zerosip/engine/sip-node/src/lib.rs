@@ -215,6 +215,30 @@ impl NodeUserAgent {
     }
 
     #[napi]
+    pub fn hold(&self, call_id: String) -> Result<()> {
+        let ua = Arc::clone(&self.inner);
+        self.runtime
+            .block_on(async move { ua.hold_by_call_id(&call_id).await })
+            .map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    #[napi]
+    pub fn resume(&self, call_id: String) -> Result<()> {
+        let ua = Arc::clone(&self.inner);
+        self.runtime
+            .block_on(async move { ua.resume_by_call_id(&call_id).await })
+            .map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    #[napi]
+    pub fn transfer(&self, call_id: String, target_uri: String) -> Result<()> {
+        let ua = Arc::clone(&self.inner);
+        self.runtime
+            .block_on(async move { ua.transfer_by_call_id(&call_id, &target_uri).await })
+            .map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    #[napi]
     pub fn send_audio_frame(&self, call_id: String, payload: Buffer, samples_count: u32) -> Result<()> {
         let ua = Arc::clone(&self.inner);
         let bytes = payload.to_vec();

@@ -103,6 +103,19 @@ impl Dialog {
             DialogState::Early
         };
 
+        // RFC 3261 §12.1.2: UAC builds route set from Record-Route headers in reverse order
+        let mut route_set: Vec<String> = response
+            .headers
+            .iter()
+            .filter_map(|h| match h {
+                Header::Other { name, value } if name.eq_ignore_ascii_case("Record-Route") => {
+                    Some(value.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        route_set.reverse();
+
         Ok(Dialog {
             id: DialogId {
                 call_id,
@@ -115,45 +128,133 @@ impl Dialog {
             local_uri: from_header.uri.clone(),
             remote_uri: to_header.uri.clone(),
             remote_target: contact_uri,
-            route_set: vec![],
+            route_set,
             is_server: false,
         })
     }
 
+    /// Create a server-side dialog (UAS) from an incoming INVITE and the local To-tag generated for 200 OK.
+    pub fn from_server_request(request: &SipRequest, local_tag: &str) -> Result<Self, ParseError> {
+        let call_id = request
+            .call_id()
+            .ok_or_else(|| ParseError::MalformedMessage("INVITE missing Call-ID".into()))?
+            .to_string();
+
+        let from_header = request
+            .headers
+            .iter()
+            .find_map(|h| match h {
+                Header::From(f) => Some(f),
+                _ => None,
+            })
+            .ok_or_else(|| ParseError::MalformedMessage("INVITE missing From header".into()))?;
+
+        let remote_tag = from_header
+            .tag
+            .as_ref()
+            .ok_or_else(|| ParseError::MalformedMessage("INVITE From missing tag".into()))?
+            .clone();
+
+        let to_header = request
+            .headers
+            .iter()
+            .find_map(|h| match h {
+                Header::To(t) => Some(t),
+                _ => None,
+            })
+            .ok_or_else(|| ParseError::MalformedMessage("INVITE missing To header".into()))?;
+
+        let contact_uri = request
+            .headers
+            .iter()
+            .find_map(|h| match h {
+                Header::Contact(c) => match c {
+                    crate::types::ContactValue::Addresses(addrs) if !addrs.is_empty() => {
+                        Some(addrs[0].uri.clone())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .unwrap_or_else(|| from_header.uri.clone());
+
+        let remote_seq = request.cseq().map(|c| c.sequence).unwrap_or(1);
+
+        // RFC 3261 §12.1.1: UAS preserves Record-Route order
+        let route_set: Vec<String> = request
+            .headers
+            .iter()
+            .filter_map(|h| match h {
+                Header::Other { name, value } if name.eq_ignore_ascii_case("Record-Route") => {
+                    Some(value.clone())
+                }
+                _ => None,
+            })
+            .collect();
+
+        Ok(Dialog {
+            id: DialogId {
+                call_id,
+                local_tag: local_tag.to_string(),
+                remote_tag,
+            },
+            state: DialogState::Confirmed,
+            local_seq: 1,
+            remote_seq,
+            local_uri: to_header.uri.clone(),
+            remote_uri: from_header.uri.clone(),
+            remote_target: contact_uri,
+            route_set,
+            is_server: true,
+        })
+    }
+
+    fn route_headers(&self) -> Vec<Header> {
+        self.route_set
+            .iter()
+            .map(|r| Header::Other {
+                name: "Route".to_string(),
+                value: r.clone(),
+            })
+            .collect()
+    }
+
     /// Construct an ACK request for a 2xx response to an INVITE in this dialog.
     pub fn create_ack(&self) -> SipRequest {
+        let mut headers = vec![
+            Header::Via(ViaHeader {
+                protocol: "SIP/2.0".to_string(),
+                transport: Transport::Udp,
+                host: "127.0.0.1".to_string(),
+                port: None,
+                branch: Some(format!("z9hG4bK-ack-{}", self.local_seq)),
+                parameters: vec![],
+            }),
+            Header::From(NameAddr {
+                display_name: None,
+                uri: self.local_uri.clone(),
+                tag: Some(self.id.local_tag.clone()),
+                parameters: vec![("tag".to_string(), Some(self.id.local_tag.clone()))],
+            }),
+            Header::To(NameAddr {
+                display_name: None,
+                uri: self.remote_uri.clone(),
+                tag: Some(self.id.remote_tag.clone()),
+                parameters: vec![("tag".to_string(), Some(self.id.remote_tag.clone()))],
+            }),
+            Header::CallId(self.id.call_id.clone()),
+            Header::CSeq(CSeqHeader {
+                sequence: self.local_seq,
+                method: Method::Ack,
+            }),
+            Header::MaxForwards(70),
+        ];
+        headers.extend(self.route_headers());
         SipRequest {
             method: Method::Ack,
             uri: self.remote_target.clone(),
             version: SipVersion::two_dot_zero(),
-            headers: vec![
-                Header::Via(ViaHeader {
-                    protocol: "SIP/2.0".to_string(),
-                    transport: Transport::Udp,
-                    host: "127.0.0.1".to_string(),
-                    port: None,
-                    branch: Some(format!("z9hG4bK-ack-{}", self.local_seq)),
-                    parameters: vec![],
-                }),
-                Header::From(NameAddr {
-                    display_name: None,
-                    uri: self.local_uri.clone(),
-                    tag: Some(self.id.local_tag.clone()),
-                    parameters: vec![("tag".to_string(), Some(self.id.local_tag.clone()))],
-                }),
-                Header::To(NameAddr {
-                    display_name: None,
-                    uri: self.remote_uri.clone(),
-                    tag: Some(self.id.remote_tag.clone()),
-                    parameters: vec![("tag".to_string(), Some(self.id.remote_tag.clone()))],
-                }),
-                Header::CallId(self.id.call_id.clone()),
-                Header::CSeq(CSeqHeader {
-                    sequence: self.local_seq,
-                    method: Method::Ack,
-                }),
-                Header::MaxForwards(70),
-            ],
+            headers,
             body: vec![],
         }
     }
@@ -161,41 +262,47 @@ impl Dialog {
     /// Construct a re-INVITE request for this dialog.
     pub fn create_reinvite(&mut self, sdp: Option<Vec<u8>>) -> SipRequest {
         self.local_seq += 1;
-        let mut request = SipRequest {
+        let body = sdp.unwrap_or_default();
+        let mut headers = vec![
+            Header::Via(ViaHeader {
+                protocol: "SIP/2.0".to_string(),
+                transport: Transport::Udp,
+                host: "127.0.0.1".to_string(),
+                port: None,
+                branch: Some(format!("z9hG4bK-reinv-{}", self.local_seq)),
+                parameters: vec![],
+            }),
+            Header::From(NameAddr {
+                display_name: None,
+                uri: self.local_uri.clone(),
+                tag: Some(self.id.local_tag.clone()),
+                parameters: vec![("tag".to_string(), Some(self.id.local_tag.clone()))],
+            }),
+            Header::To(NameAddr {
+                display_name: None,
+                uri: self.remote_uri.clone(),
+                tag: Some(self.id.remote_tag.clone()),
+                parameters: vec![("tag".to_string(), Some(self.id.remote_tag.clone()))],
+            }),
+            Header::CallId(self.id.call_id.clone()),
+            Header::CSeq(CSeqHeader {
+                sequence: self.local_seq,
+                method: Method::Invite,
+            }),
+            Header::MaxForwards(70),
+        ];
+        headers.extend(self.route_headers());
+        if !body.is_empty() {
+            headers.push(Header::ContentType("application/sdp".to_string()));
+            headers.push(Header::ContentLength(body.len() as u32));
+        }
+        SipRequest {
             method: Method::Invite,
             uri: self.remote_target.clone(),
             version: SipVersion::two_dot_zero(),
-            headers: vec![
-                Header::Via(ViaHeader {
-                    protocol: "SIP/2.0".to_string(),
-                    transport: Transport::Udp,
-                    host: "127.0.0.1".to_string(),
-                    port: None,
-                    branch: Some(format!("z9hG4bK-reinv-{}", self.local_seq)),
-                    parameters: vec![],
-                }),
-                Header::From(NameAddr {
-                    display_name: None,
-                    uri: self.local_uri.clone(),
-                    tag: Some(self.id.local_tag.clone()),
-                    parameters: vec![("tag".to_string(), Some(self.id.local_tag.clone()))],
-                }),
-                Header::To(NameAddr {
-                    display_name: None,
-                    uri: self.remote_uri.clone(),
-                    tag: Some(self.id.remote_tag.clone()),
-                    parameters: vec![("tag".to_string(), Some(self.id.remote_tag.clone()))],
-                }),
-                Header::CallId(self.id.call_id.clone()),
-                Header::CSeq(CSeqHeader {
-                    sequence: self.local_seq,
-                    method: Method::Invite,
-                }),
-                Header::MaxForwards(70),
-            ],
-            body: sdp.unwrap_or_default(),
-        };
-        request
+            headers,
+            body,
+        }
     }
 
     /// Construct a REFER request to transfer this dialog.
@@ -233,7 +340,10 @@ impl Dialog {
                 }),
                 Header::MaxForwards(70),
                 Header::Other { name: "Refer-To".to_string(), value: format!("<{}>", target_uri) },
-            ],
+            ]
+            .into_iter()
+            .chain(self.route_headers())
+            .collect(),
             body: vec![],
         }
     }
@@ -241,38 +351,40 @@ impl Dialog {
     /// Construct a BYE request to terminate this dialog.
     pub fn create_bye(&mut self) -> SipRequest {
         self.local_seq += 1;
+        let mut headers = vec![
+            Header::Via(ViaHeader {
+                protocol: "SIP/2.0".to_string(),
+                transport: Transport::Udp,
+                host: "127.0.0.1".to_string(),
+                port: None,
+                branch: Some(format!("z9hG4bK-bye-{}", self.local_seq)),
+                parameters: vec![],
+            }),
+            Header::From(NameAddr {
+                display_name: None,
+                uri: self.local_uri.clone(),
+                tag: Some(self.id.local_tag.clone()),
+                parameters: vec![("tag".to_string(), Some(self.id.local_tag.clone()))],
+            }),
+            Header::To(NameAddr {
+                display_name: None,
+                uri: self.remote_uri.clone(),
+                tag: Some(self.id.remote_tag.clone()),
+                parameters: vec![("tag".to_string(), Some(self.id.remote_tag.clone()))],
+            }),
+            Header::CallId(self.id.call_id.clone()),
+            Header::CSeq(CSeqHeader {
+                sequence: self.local_seq,
+                method: Method::Bye,
+            }),
+            Header::MaxForwards(70),
+        ];
+        headers.extend(self.route_headers());
         SipRequest {
             method: Method::Bye,
             uri: self.remote_target.clone(),
             version: SipVersion::two_dot_zero(),
-            headers: vec![
-                Header::Via(ViaHeader {
-                    protocol: "SIP/2.0".to_string(),
-                    transport: Transport::Udp,
-                    host: "127.0.0.1".to_string(),
-                    port: None,
-                    branch: Some(format!("z9hG4bK-bye-{}", self.local_seq)),
-                    parameters: vec![],
-                }),
-                Header::From(NameAddr {
-                    display_name: None,
-                    uri: self.local_uri.clone(),
-                    tag: Some(self.id.local_tag.clone()),
-                    parameters: vec![("tag".to_string(), Some(self.id.local_tag.clone()))],
-                }),
-                Header::To(NameAddr {
-                    display_name: None,
-                    uri: self.remote_uri.clone(),
-                    tag: Some(self.id.remote_tag.clone()),
-                    parameters: vec![("tag".to_string(), Some(self.id.remote_tag.clone()))],
-                }),
-                Header::CallId(self.id.call_id.clone()),
-                Header::CSeq(CSeqHeader {
-                    sequence: self.local_seq,
-                    method: Method::Bye,
-                }),
-                Header::MaxForwards(70),
-            ],
+            headers,
             body: vec![],
         }
     }
@@ -344,5 +456,62 @@ Content-Length: 0\r\n\
         assert_eq!(bye.method, Method::Bye);
         assert_eq!(bye.uri.host, "192.0.2.4");
         assert_eq!(bye.cseq().map(|c| c.sequence), Some(314160));
+    }
+
+    #[test]
+    fn test_dialog_server_and_record_route_set() {
+        let req_bytes = b"INVITE sip:bob@biloxi.com SIP/2.0\r\n\
+Via: SIP/2.0/UDP pc33.atlanta.com;branch=z9hG4bK776\r\n\
+Record-Route: <sip:p2.biloxi.com;lr>\r\n\
+Record-Route: <sip:p1.atlanta.com;lr>\r\n\
+From: Alice <sip:alice@atlanta.com>;tag=1928301774\r\n\
+To: Bob <sip:bob@biloxi.com>\r\n\
+Call-ID: rr-test@atlanta.com\r\n\
+CSeq: 1 INVITE\r\n\
+Contact: <sip:alice@192.0.2.1>\r\n\
+Content-Length: 0\r\n\
+\r\n";
+
+        let resp_bytes = b"SIP/2.0 200 OK\r\n\
+Via: SIP/2.0/UDP pc33.atlanta.com;branch=z9hG4bK776\r\n\
+Record-Route: <sip:p2.biloxi.com;lr>\r\n\
+Record-Route: <sip:p1.atlanta.com;lr>\r\n\
+From: Alice <sip:alice@atlanta.com>;tag=1928301774\r\n\
+To: Bob <sip:bob@biloxi.com>;tag=bob-tag-1\r\n\
+Call-ID: rr-test@atlanta.com\r\n\
+CSeq: 1 INVITE\r\n\
+Contact: <sip:bob@192.0.2.2>\r\n\
+Content-Length: 0\r\n\
+\r\n";
+
+        let req = parser::parse_request(req_bytes).unwrap();
+        let resp = parser::parse_response(resp_bytes).unwrap();
+
+        // Client reverses Record-Route
+        let mut client_dialog = Dialog::from_client_response(&req, &resp).unwrap();
+        assert_eq!(
+            client_dialog.route_set,
+            vec!["<sip:p1.atlanta.com;lr>", "<sip:p2.biloxi.com;lr>"]
+        );
+        let bye = client_dialog.create_bye();
+        let bye_routes: Vec<_> = bye
+            .headers
+            .iter()
+            .filter_map(|h| match h {
+                Header::Other { name, value } if name == "Route" => Some(value.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bye_routes, vec!["<sip:p1.atlanta.com;lr>", "<sip:p2.biloxi.com;lr>"]);
+
+        // Server preserves Record-Route order
+        let server_dialog = Dialog::from_server_request(&req, "bob-tag-1").unwrap();
+        assert!(server_dialog.is_server);
+        assert_eq!(server_dialog.id.local_tag, "bob-tag-1");
+        assert_eq!(server_dialog.id.remote_tag, "1928301774");
+        assert_eq!(
+            server_dialog.route_set,
+            vec!["<sip:p2.biloxi.com;lr>", "<sip:p1.atlanta.com;lr>"]
+        );
     }
 }

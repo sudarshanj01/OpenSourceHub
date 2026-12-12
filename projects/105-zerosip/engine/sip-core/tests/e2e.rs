@@ -1,4 +1,4 @@
-use sip_core::agent::{UserAgent, UserAgentEvent};
+use sip_core::agent::UserAgent;
 use std::time::Duration;
 
 #[tokio::test]

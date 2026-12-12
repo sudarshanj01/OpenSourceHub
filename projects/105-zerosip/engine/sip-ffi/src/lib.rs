@@ -100,8 +100,11 @@ pub unsafe extern "C" fn sip_ua_make_call(
 
     match result {
         Ok(key) => {
-            let key_str = format!("{:?}", key);
-            CString::new(key_str).unwrap().into_raw()
+            let key_str = format!("{:?}", key).replace('\0', "");
+            match CString::new(key_str) {
+                Ok(cs) => cs.into_raw(),
+                Err(_) => std::ptr::null_mut(),
+            }
         }
         Err(_) => std::ptr::null_mut(),
     }
@@ -204,40 +207,242 @@ pub unsafe extern "C" fn sip_ua_poll_event(ua: *mut SipUserAgent) -> *mut c_char
     });
 
     if let Some(e) = event {
-        // Return a JSON string representation
+        // Return a properly escaped JSON string representation (prevents JSON injection from untrusted SIP headers)
         let json_str = match e {
             UserAgentEvent::IncomingCall { call_id, from, to, sdp } => {
-                format!(r#"{{"type":"IncomingCall","call_id":"{}","from":"{}","to":"{}","sdp":{}}}"#, 
-                    call_id, from, to, 
-                    if sdp.is_some() { "true" } else { "false" })
+                format!(
+                    r#"{{"type":"IncomingCall","call_id":"{}","from":"{}","to":"{}","sdp":{}}}"#,
+                    escape_json(&call_id),
+                    escape_json(&from),
+                    escape_json(&to),
+                    if sdp.is_some() { "true" } else { "false" }
+                )
             }
             UserAgentEvent::CallRinging { call_id } => {
-                format!(r#"{{"type":"CallRinging","call_id":"{}"}}"#, call_id)
+                format!(r#"{{"type":"CallRinging","call_id":"{}"}}"#, escape_json(&call_id))
             }
             UserAgentEvent::CallAnswered { call_id } => {
-                format!(r#"{{"type":"CallAnswered","call_id":"{}"}}"#, call_id)
+                format!(r#"{{"type":"CallAnswered","call_id":"{}"}}"#, escape_json(&call_id))
             }
             UserAgentEvent::CallHungUp { call_id } => {
-                format!(r#"{{"type":"CallHungUp","call_id":"{}"}}"#, call_id)
+                format!(r#"{{"type":"CallHungUp","call_id":"{}"}}"#, escape_json(&call_id))
             }
             UserAgentEvent::CallFailed { call_id, code, reason } => {
-                format!(r#"{{"type":"CallFailed","call_id":"{}","code":{},"reason":"{}"}}"#, call_id, code, reason)
+                format!(
+                    r#"{{"type":"CallFailed","call_id":"{}","code":{},"reason":"{}"}}"#,
+                    escape_json(&call_id),
+                    code,
+                    escape_json(&reason)
+                )
             }
             UserAgentEvent::Registered { aor } => {
-                format!(r#"{{"type":"Registered","aor":"{}"}}"#, aor)
+                format!(r#"{{"type":"Registered","aor":"{}"}}"#, escape_json(&aor))
             }
             UserAgentEvent::RegistrationFailed { aor, code, reason } => {
-                format!(r#"{{"type":"RegistrationFailed","aor":"{}","code":{},"reason":"{}"}}"#, aor, code, reason)
+                format!(
+                    r#"{{"type":"RegistrationFailed","aor":"{}","code":{},"reason":"{}"}}"#,
+                    escape_json(&aor),
+                    code,
+                    escape_json(&reason)
+                )
             }
             UserAgentEvent::AudioFrame { call_id, payload_type, sequence_number, timestamp, payload } => {
-                format!(r#"{{"type":"AudioFrame","call_id":"{}","payload_type":{},"sequence_number":{},"timestamp":{},"bytes":{}}}"#,
-                    call_id, payload_type, sequence_number, timestamp, payload.len())
+                format!(
+                    r#"{{"type":"AudioFrame","call_id":"{}","payload_type":{},"sequence_number":{},"timestamp":{},"bytes":{}}}"#,
+                    escape_json(&call_id),
+                    payload_type,
+                    sequence_number,
+                    timestamp,
+                    payload.len()
+                )
             }
         };
-        CString::new(json_str).unwrap().into_raw()
+        let sanitized = json_str.replace('\0', "");
+        match CString::new(sanitized) {
+            Ok(cs) => cs.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        }
     } else {
         std::ptr::null_mut()
     }
+}
+
+fn escape_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sip_ua_hangup(ua: *mut SipUserAgent, call_id: *const c_char) -> i32 {
+    if ua.is_null() || call_id.is_null() {
+        return -1;
+    }
+    let handle = &*ua;
+    let call_id_str = match CStr::from_ptr(call_id).to_str() {
+        Ok(s) => s.to_string(),
+        Err(_) => return -1,
+    };
+    let inner = Arc::clone(&handle.inner);
+    let res = handle.runtime.block_on(async move { inner.hangup_by_call_id(&call_id_str).await });
+    if res.is_ok() { 0 } else { -1 }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sip_ua_cancel(ua: *mut SipUserAgent, call_id: *const c_char) -> i32 {
+    if ua.is_null() || call_id.is_null() {
+        return -1;
+    }
+    let handle = &*ua;
+    let call_id_str = match CStr::from_ptr(call_id).to_str() {
+        Ok(s) => s.to_string(),
+        Err(_) => return -1,
+    };
+    let inner = Arc::clone(&handle.inner);
+    let res = handle.runtime.block_on(async move { inner.cancel(&call_id_str).await });
+    if res.is_ok() { 0 } else { -1 }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sip_ua_hold(ua: *mut SipUserAgent, call_id: *const c_char) -> i32 {
+    if ua.is_null() || call_id.is_null() {
+        return -1;
+    }
+    let handle = &*ua;
+    let call_id_str = match CStr::from_ptr(call_id).to_str() {
+        Ok(s) => s.to_string(),
+        Err(_) => return -1,
+    };
+    let inner = Arc::clone(&handle.inner);
+    let res = handle.runtime.block_on(async move { inner.hold_by_call_id(&call_id_str).await });
+    if res.is_ok() { 0 } else { -1 }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sip_ua_resume(ua: *mut SipUserAgent, call_id: *const c_char) -> i32 {
+    if ua.is_null() || call_id.is_null() {
+        return -1;
+    }
+    let handle = &*ua;
+    let call_id_str = match CStr::from_ptr(call_id).to_str() {
+        Ok(s) => s.to_string(),
+        Err(_) => return -1,
+    };
+    let inner = Arc::clone(&handle.inner);
+    let res = handle.runtime.block_on(async move { inner.resume_by_call_id(&call_id_str).await });
+    if res.is_ok() { 0 } else { -1 }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sip_ua_transfer(
+    ua: *mut SipUserAgent,
+    call_id: *const c_char,
+    target_uri: *const c_char,
+) -> i32 {
+    if ua.is_null() || call_id.is_null() || target_uri.is_null() {
+        return -1;
+    }
+    let handle = &*ua;
+    let call_id_str = match CStr::from_ptr(call_id).to_str() {
+        Ok(s) => s.to_string(),
+        Err(_) => return -1,
+    };
+    let target_str = match CStr::from_ptr(target_uri).to_str() {
+        Ok(s) => s.to_string(),
+        Err(_) => return -1,
+    };
+    let inner = Arc::clone(&handle.inner);
+    let res = handle.runtime.block_on(async move { inner.transfer_by_call_id(&call_id_str, &target_str).await });
+    if res.is_ok() { 0 } else { -1 }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sip_ua_send_audio_frame(
+    ua: *mut SipUserAgent,
+    call_id: *const c_char,
+    payload: *const u8,
+    payload_len: usize,
+    samples_count: u32,
+) -> i32 {
+    if ua.is_null() || call_id.is_null() || (payload.is_null() && payload_len > 0) {
+        return -1;
+    }
+    let handle = &*ua;
+    let call_id_str = match CStr::from_ptr(call_id).to_str() {
+        Ok(s) => s.to_string(),
+        Err(_) => return -1,
+    };
+    let bytes = if payload_len > 0 {
+        std::slice::from_raw_parts(payload, payload_len).to_vec()
+    } else {
+        Vec::new()
+    };
+    let inner = Arc::clone(&handle.inner);
+    let res = handle.runtime.block_on(async move {
+        inner.send_audio_frame(&call_id_str, bytes, samples_count).await
+    });
+    if res.is_ok() { 0 } else { -1 }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sip_ua_send_pcm_audio(
+    ua: *mut SipUserAgent,
+    call_id: *const c_char,
+    pcm_samples: *const i16,
+    samples_len: usize,
+    sample_rate: u32,
+) -> i32 {
+    if ua.is_null() || call_id.is_null() || (pcm_samples.is_null() && samples_len > 0) {
+        return -1;
+    }
+    let handle = &*ua;
+    let call_id_str = match CStr::from_ptr(call_id).to_str() {
+        Ok(s) => s.to_string(),
+        Err(_) => return -1,
+    };
+    let samples = if samples_len > 0 {
+        std::slice::from_raw_parts(pcm_samples, samples_len).to_vec()
+    } else {
+        Vec::new()
+    };
+    let inner = Arc::clone(&handle.inner);
+    let res = handle.runtime.block_on(async move {
+        inner.send_pcm_audio(&call_id_str, &samples, sample_rate).await
+    });
+    if res.is_ok() { 0 } else { -1 }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sip_ua_send_dtmf(
+    ua: *mut SipUserAgent,
+    call_id: *const c_char,
+    digit: c_char,
+    duration_ms: u32,
+) -> i32 {
+    if ua.is_null() || call_id.is_null() {
+        return -1;
+    }
+    let handle = &*ua;
+    let call_id_str = match CStr::from_ptr(call_id).to_str() {
+        Ok(s) => s.to_string(),
+        Err(_) => return -1,
+    };
+    let ch = (digit as u8) as char;
+    let inner = Arc::clone(&handle.inner);
+    let res = handle.runtime.block_on(async move {
+        inner.send_dtmf(&call_id_str, ch, duration_ms).await
+    });
+    if res.is_ok() { 0 } else { -1 }
 }
 
 #[cfg(test)]
@@ -257,6 +462,35 @@ mod tests {
             assert!(!key.is_null());
 
             sip_string_free(key);
+            sip_ua_free(ua);
+        }
+    }
+
+    #[test]
+    fn test_json_escape_prevents_injection() {
+        let hostile = "sip:a\"b\\c\n\r\t\x01@evil.com";
+        let escaped = escape_json(hostile);
+        assert_eq!(escaped, "sip:a\\\"b\\\\c\\n\\r\\t\\u0001@evil.com");
+    }
+
+    #[test]
+    fn test_c_abi_null_safety_and_controls() {
+        let addr = CString::new("127.0.0.1:0").unwrap();
+        let cid = CString::new("nonexistent-call").unwrap();
+        let target = CString::new("sip:carol@127.0.0.1:5060").unwrap();
+        unsafe {
+            assert_eq!(sip_ua_hangup(std::ptr::null_mut(), cid.as_ptr()), -1);
+            assert_eq!(sip_ua_cancel(std::ptr::null_mut(), cid.as_ptr()), -1);
+            assert_eq!(sip_ua_send_audio_frame(std::ptr::null_mut(), cid.as_ptr(), std::ptr::null(), 10, 160), -1);
+
+            let ua = sip_ua_new(addr.as_ptr());
+            assert!(!ua.is_null());
+            assert_eq!(sip_ua_hangup(ua, cid.as_ptr()), 0);
+            assert_eq!(sip_ua_cancel(ua, cid.as_ptr()), 0);
+            assert_eq!(sip_ua_hold(ua, cid.as_ptr()), 0);
+            assert_eq!(sip_ua_resume(ua, cid.as_ptr()), 0);
+            assert_eq!(sip_ua_transfer(ua, cid.as_ptr(), target.as_ptr()), 0);
+            assert_eq!(sip_ua_send_dtmf(ua, cid.as_ptr(), b'5' as c_char, 160), -1); // no media session yet
             sip_ua_free(ua);
         }
     }

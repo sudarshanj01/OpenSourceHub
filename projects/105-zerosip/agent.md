@@ -1,7 +1,7 @@
 # 🤖 Project Manual & Master Architecture Plan: ZeroSIP (`agent.md`)
 
 > **ZeroSIP** (`projects/105-zerosip/`) — A pure-Rust, zero-C-compiler, multi-language SIP, SDP, RTP, and scalable Proxy/Media engine designed to replace **PJSIP / PJSUA** and eliminate the **Kamailio + RTPEngine** operational split.  
-> **Status:** `🔄 IN_PROGRESS` (Planning & v1.0 Architecture Phase)
+> **Status:** `🔄 IN_PROGRESS` (Core Engine + Full Binding Parity Complete — Awaiting Live Trunk / Packaging Verification)
 
 ---
 
@@ -55,27 +55,23 @@ Unlike hosted web apps in OpenSourceHub, **ZeroSIP** is primarily a **multi-lang
 
 *(Grounded in the actual code in [`engine/`](engine/), superseding optimistic claims in [`engine/WIKI.md`](engine/WIKI.md). Keep both files in sync as milestones land.)*
 
-### ✅ Already Implemented & Passing (`98/98` lib unit tests in `sip-core`)
+### ✅ Already Implemented & Verified in Workspace
 - **SIP Parser & Serializer** ([`sip-core/src/parser/`](engine/sip-core/src/parser/), [`sip-core/src/types/`](engine/sip-core/src/types/)): Request/Response parsing, compact headers, `Header::Other` preservation, serialization.
-- **RFC 3261 Transactions & Dialogs** ([`sip-core/src/transaction/`](engine/sip-core/src/transaction/), [`sip-core/src/dialog/`](engine/sip-core/src/dialog/)): INVITE & Non-INVITE client/server state machines, dialog & CSeq tracking.
-- **Transports** ([`sip-core/src/transport/`](engine/sip-core/src/transport/)): UDP, TCP, TLS (`tokio-rustls`), DNS SRV (`hickory-resolver`).
-- **Digest Auth**: MD5 `WWW-Authenticate` / `Authorization` (`qop=auth`).
-- **SDP Parser**: Session/media descriptions, `rtpmap`, `fmtp`, direction attributes.
-- **Standalone RTP Primitives** ([`sip-core/src/rtp/`](engine/sip-core/src/rtp/)): RTP packet parse/serialize, RTCP RR, jitter buffer, RFC 4733 DTMF payload, G.711 µ-law (`PCMU`) encode/decode, standalone `RtpSession`.
-- **Basic `UserAgent` & Initial Bindings**: `make_call`, `answer`, `reject`, `register`, `hangup`, `hold`, `resume`, `transfer` in `ua.rs`; initial wrappers in `sip-python`, `sip-node`, `sip-ffi`, `sip-go`.
+- **RFC 3261 Transactions & Symmetric Dialogs** ([`sip-core/src/transaction/`](engine/sip-core/src/transaction/), [`sip-core/src/dialog/`](engine/sip-core/src/dialog/)): Client & server dialogs (`from_client_response` & `from_server_request`), `Record-Route` → `Route` set preservation/reversal on `ACK`/`re-INVITE`/`REFER`/`BYE`, `Content-Type: application/sdp` on re-INVITE.
+- **Transports & NAT** ([`sip-core/src/transport/`](engine/sip-core/src/transport/)): UDP, TCP, TLS (`tokio-rustls`), DNS SRV (`hickory-resolver`), RFC 3581 `rport`, RFC 5389 STUN Binding client (`stun.rs`) with OS-seeded transaction IDs.
+- **Digest Auth & Auto-Refresh**: MD5 `WWW-Authenticate` (`401`) & `Proxy-Authenticate` (`407`) on `REGISTER` and `INVITE` (`make_call_with_auth`), plus automatic `REGISTER` refresh timer at ~80% of expiry.
+- **SDP + Real Wired Media (`RtpSession`)** ([`sip-core/src/agent/ua.rs`](engine/sip-core/src/agent/ua.rs), [`sip-core/src/rtp/`](engine/sip-core/src/rtp/)): Per-call RTP socket binding, SDP offer/answer negotiation, atomic sequence/timestamp counters, `AudioFrame` events, `send_audio_frame`, `send_pcm_audio` (with pure-Rust `8kHz ↔ 16/24/48kHz` resampling), `send_dtmf`, `PCMU` + `PCMA` codecs, `cancel` (outgoing & incoming `487`), DNS-backed `hangup`, `hold`/`resume`/`transfer` by `call_id`.
+- **Scale Layer** ([`sip-core/src/engine/mod.rs`](engine/sip-core/src/engine/mod.rs)): Multi-instance, multi-IP `SipEngine` (no global singletons), built-in registrar/location table, proxy `forward_request()`, and `MediaRelaySession` (bidirectional symmetric RTP relay + live `RelayAudioTap` for Voice AI).
+- **Full Binding Parity & Security Hardening**:
+  - `sip-node` (`src/lib.rs` + `index.d.ts`) and `sip-python` (`src/lib.rs` + `sip_python.pyi`) expose uniform call, auth, hold/resume/transfer, DTMF, and audio methods.
+  - `sip-ffi` (`src/lib.rs` + `sip_ffi.h`) and `sip-go` (`sip.go`) expose the full C ABI & Go API with JSON escaping (prevents header injection) and NUL-safe `CString` handling.
+  - Cross-platform release CI workflow added at [`engine/.github/workflows/release.yml`](engine/.github/workflows/release.yml).
 
-### ❌ Gaps, Bugs & Missing Capabilities Blocking v1.0
-1. **Broken Integration Test**: [`engine/sip-core/tests/e2e.rs`](engine/sip-core/tests/e2e.rs) fails to compile (`use sip_core::...` vs package name `sip-core-2026`).
-2. **Media Not Wired Into `UserAgent`**: `RtpSession` is completely disconnected from `UserAgent`—no per-call RTP socket/port allocation, no SDP offer/answer negotiation, `hold()`/`resume()` hardcode `127.0.0.1` and port `8000`, and no audio frame I/O or `send_dtmf` methods on `UserAgent`.
-3. **Missing Codecs**: Only `PCMU` exists in [`codec.rs`](engine/sip-core/src/rtp/codec.rs); `PCMA` (A-law), `Opus`, and PCM resampling are not implemented.
-4. **SIP Trunk & NAT Interop Gaps**:
-   - `hangup()` falls back to port `5060` without honoring `Record-Route` / `Route` sets or TCP/TLS transport selection.
-   - Missing `CANCEL` (aborting outgoing ringing calls), `407 Proxy-Authenticate` on `INVITE`, automatic `REGISTER` refresh timers, and Session Timers (RFC 4028).
-   - No STUN / TURN / ICE-lite, `rport` (RFC 3581), symmetric RTP, or SRTP / DTLS-SRTP.
-5. **Binding Parity & Blocking Calls**:
-   - `sip-node` and `sip-ffi` only expose `makeCall`, `answer`, `reject`, `register`, `pollEvent` (missing `hangup`, `cancel`, `hold`, `resume`, `transfer`, `sendDtmf`, audio streams) and use `runtime.block_on` instead of async Promises/callbacks.
-6. **No Scale / Kamailio + RTPEngine Layer Yet**:
-   - No multi-IP / multi-listener `SipEngine` pool, no stateful/stateless SIP proxy & registrar router, and no RTP relay / media forking / transcoding worker pool.
+### ⏳ Remaining Before Public v1.0 Tag
+- Live carrier/trunk interop testing (Twilio/Telnyx/Asterisk) & `SRTP` / `DTLS-SRTP` media encryption.
+- Optional pure-Rust `Opus` codec integration (avoiding `libopus` C build dependency).
+- Async Promise / `asyncio` non-blocking wrappers on `sip-node` / `sip-python` (currently `block_on` per call).
+- Publishing prebuilt binaries from CI to npm (`zerosip`), PyPI (`zerosip`), and crates.io (`zerosip-core`).
 
 ---
 

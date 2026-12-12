@@ -3,14 +3,16 @@ requires = ["maturin>=1.0,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "sip-python-2026"
-version = "0.1.0"
-description = "Python bindings for the sip-core library"
-authors = [
-    { name = "Antigravity Agent" }
-]
+name = "zerosip"
+version = "0.2.0"
+description = "Zero-C-compiler pure-Rust SIP, SDP, RTP & Voice AI media engine for Python"
+readme = "../../README.md"
 license = { text = "MIT OR Apache-2.0" }
+requires-python = ">=3.9"
 dependencies = []
+
+[project.urls]
+Repository = "https://github.com/sudarshanj01/OpenSourceHub"
 
 [tool.maturin]
 features = ["pyo3/extension-module"]

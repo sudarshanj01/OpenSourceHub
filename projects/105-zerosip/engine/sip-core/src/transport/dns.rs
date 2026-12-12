@@ -11,10 +11,9 @@
 // 3. Otherwise do SRV for `_sip._udp.<domain>` (and technically `_sip._tcp`).
 // 4. Fallback to A/AAAA lookup if SRV fails.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use hickory_resolver::{TokioAsyncResolver, config::{ResolverConfig, ResolverOpts}};
-use hickory_resolver::lookup::SrvLookup;
 use crate::types::{Scheme, Transport};
 
 /// SIP DNS Resolver encapsulating hickory-resolver
@@ -109,7 +108,7 @@ impl DnsResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{Scheme, Transport};
+    use crate::types::Scheme;
 
     // Note: Since this queries real DNS, we test with well-known domains.
     // In a pure hermetic CI, we would mock the resolver, but for this library 

@@ -134,6 +134,12 @@ impl TransactionManager {
         request: SipRequest,
         dest: SocketAddr,
     ) -> Result<TransactionKey, std::io::Error> {
+        if TransactionKey::from_request(&request).is_none() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Request missing Via branch for transaction",
+            ));
+        }
         let (txn, initial_event) = ClientTransaction::new(request.clone());
         let key = txn.key.clone();
 

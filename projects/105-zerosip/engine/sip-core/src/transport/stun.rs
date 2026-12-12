@@ -113,7 +113,7 @@ pub async fn discover_mapped_addr(
     stun_server: SocketAddr,
     timeout: Duration,
 ) -> Result<SocketAddr, std::io::Error> {
-    let tx_id: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    let tx_id = random_tx_id();
     let req = build_binding_request(tx_id);
     socket.send_to(&req, stun_server).await?;
 
@@ -124,6 +124,25 @@ pub async fn discover_mapped_addr(
 
     parse_binding_response(&buf[..n], &tx_id)
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid STUN response"))
+}
+
+fn random_tx_id() -> [u8; 12] {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+    let a = h1.finish().to_be_bytes();
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+    let b = h2.finish().to_be_bytes();
+
+    let mut id = [0u8; 12];
+    id[0..8].copy_from_slice(&a);
+    id[8..12].copy_from_slice(&b[0..4]);
+    id
 }
 
 #[cfg(test)]

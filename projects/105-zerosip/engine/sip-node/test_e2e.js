@@ -2,61 +2,72 @@ const sip = require('./sip_node.node');
 
 async function runTest() {
     console.log("Starting End-to-End Test...");
-    
-    // Process 1: Bob (answering side)
-    const bob = new sip.NodeUserAgent("127.0.0.1:5060");
+
+    // Bob (answering side) — ephemeral port to avoid EADDRINUSE collisions
+    const bob = new sip.NodeUserAgent("127.0.0.1:0");
     console.log("Bob is listening on", bob.localAddr);
-    
+
     let bobReceivedCall = false;
     let bobAnswered = false;
+    let bobGotAudio = false;
+    let bobHungUp = false;
 
     const bobInterval = setInterval(() => {
         const e = bob.pollEvent();
         if (e) {
-            console.log("Bob received event:", e);
             if (e.type === 'IncomingCall') {
                 bobReceivedCall = true;
-                console.log(`Bob answering call from ${e.from}`);
                 bob.answer(e.callId, null);
                 bobAnswered = true;
+            } else if (e.type === 'AudioFrame') {
+                bobGotAudio = true;
+            } else if (e.type === 'CallHungUp') {
+                bobHungUp = true;
             }
         }
     }, 10);
 
-    // Process 2: Alice (calling side)
-    const alice = new sip.NodeUserAgent("127.0.0.1:5061");
+    // Alice (calling side)
+    const alice = new sip.NodeUserAgent("127.0.0.1:0");
     console.log("Alice is calling from", alice.localAddr);
-    
+
     await new Promise(resolve => setTimeout(resolve, 100));
-    
-    const callId = alice.makeCall("sip:bob@127.0.0.1:5060");
-    console.log("Alice placed call:", callId);
-    
+
+    const callKey = alice.makeCall(`sip:bob@${bob.localAddr}`, null);
+    console.log("Alice placed call:", callKey);
+
     let aliceCallAnswered = false;
-    
+    let activeCallId = null;
+
     const aliceInterval = setInterval(() => {
         const e = alice.pollEvent();
         if (e) {
-            console.log("Alice received event:", e);
             if (e.type === 'CallAnswered') {
                 aliceCallAnswered = true;
-                console.log("Alice's call was answered!");
+                activeCallId = e.callId;
+                alice.sendAudioFrame(e.callId, Buffer.alloc(160, 0x7f), 160);
+                setTimeout(() => alice.hangup(e.callId), 100);
             }
         }
     }, 10);
 
-    // Wait for the test to complete
-    await new Promise(resolve => setTimeout(resolve, 2000));
-    
+    await new Promise(resolve => setTimeout(resolve, 1500));
+
     clearInterval(bobInterval);
     clearInterval(aliceInterval);
-    
-    if (bobReceivedCall && bobAnswered && aliceCallAnswered) {
-        console.log("✅ End-to-End Test PASSED!");
+
+    if (bobReceivedCall && bobAnswered && aliceCallAnswered && bobGotAudio && bobHungUp) {
+        console.log("✅ End-to-End Test PASSED (call + audio + hangup)!");
         process.exit(0);
     } else {
-        console.error("❌ End-to-End Test FAILED!");
-        console.error("bobReceivedCall:", bobReceivedCall, "bobAnswered:", bobAnswered, "aliceCallAnswered:", aliceCallAnswered);
+        console.error("❌ End-to-End Test FAILED!", {
+            bobReceivedCall,
+            bobAnswered,
+            aliceCallAnswered,
+            activeCallId,
+            bobGotAudio,
+            bobHungUp,
+        });
         process.exit(1);
     }
 }

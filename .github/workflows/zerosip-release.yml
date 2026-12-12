@@ -1,0 +1,97 @@
+name: ZeroSIP Release (PyPI & npm Trusted Publishing)
+
+on:
+  push:
+    tags:
+      - 'zerosip-v*'
+  workflow_dispatch:
+
+jobs:
+  test-core:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: projects/105-zerosip/engine
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
+  build-python-wheels:
+    needs: test-core
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-14, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: projects/105-zerosip/engine/sip-python
+          args: --release --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-wheels-${{ matrix.os }}
+          path: projects/105-zerosip/engine/sip-python/dist
+
+  publish-pypi:
+    needs: build-python-wheels
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: python-wheels-*
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  build-node-addons:
+    needs: test-core
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-14, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install napi-rs CLI and build
+        working-directory: projects/105-zerosip/engine/sip-node
+        run: |
+          npm ci
+          npx napi build --platform --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: node-addon-${{ matrix.os }}
+          path: projects/105-zerosip/engine/sip-node/*.node
+
+  publish-npm:
+    needs: build-node-addons
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: node-addon-*
+          path: projects/105-zerosip/engine/sip-node
+          merge-multiple: true
+      - name: Publish to npm via OIDC Trusted Publishing
+        working-directory: projects/105-zerosip/engine/sip-node
+        run: npm publish --provenance --access public

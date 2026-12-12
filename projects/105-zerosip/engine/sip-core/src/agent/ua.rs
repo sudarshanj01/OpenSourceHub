@@ -506,6 +506,33 @@ impl UserAgent {
         Ok(media)
     }
 
+    /// Put an active call on hold by Call-ID.
+    pub async fn hold_by_call_id(&self, call_id: &str) -> Result<(), ParseError> {
+        let dialog_id = self.call_dialogs.lock().await.get(call_id).cloned();
+        if let Some(id) = dialog_id {
+            self.hold(&id).await?;
+        }
+        Ok(())
+    }
+
+    /// Resume a held call by Call-ID.
+    pub async fn resume_by_call_id(&self, call_id: &str) -> Result<(), ParseError> {
+        let dialog_id = self.call_dialogs.lock().await.get(call_id).cloned();
+        if let Some(id) = dialog_id {
+            self.resume(&id).await?;
+        }
+        Ok(())
+    }
+
+    /// Transfer an active call by Call-ID using REFER (RFC 3515).
+    pub async fn transfer_by_call_id(&self, call_id: &str, target_uri: &str) -> Result<(), ParseError> {
+        let dialog_id = self.call_dialogs.lock().await.get(call_id).cloned();
+        if let Some(id) = dialog_id {
+            self.transfer(&id, target_uri).await?;
+        }
+        Ok(())
+    }
+
     /// Put an active call on hold by sending a re-INVITE with a=sendonly.
     pub async fn hold(&self, dialog_id: &DialogId) -> Result<(), ParseError> {
         self.reinvite(dialog_id, "a=sendonly").await
@@ -585,8 +612,32 @@ impl UserAgent {
                 let mut regs = self.registrations.lock().await;
                 if let Some(ctx) = regs.get_mut(&call_id_str) {
                     if response.status_code == 200 {
-                        let _ = event_tx.send(UserAgentEvent::Registered { aor: ctx.aor.clone() }).await;
+                        let aor = ctx.aor.clone();
+                        let registrar = ctx.registrar.clone();
+                        let username = ctx.username.clone();
+                        let password = ctx.password.clone();
+                        let expiry = ctx.expiry;
+                        let _ = event_tx.send(UserAgentEvent::Registered { aor: aor.clone() }).await;
                         regs.remove(&call_id_str);
+                        drop(regs);
+
+                        // Auto-refresh registration at ~80% of expiry (minimum 30s) to keep trunks alive
+                        if expiry >= 30 {
+                            let refresh_secs = ((expiry as f64) * 0.8) as u64;
+                            let tm_check = Arc::downgrade(&self.transaction_manager);
+                            let dns_ref = Arc::clone(&self.dns_resolver);
+                            let regs_ref = Arc::clone(&self.registrations);
+                            let local_addr = self.local_addr;
+                            tokio::spawn(async move {
+                                tokio::time::sleep(std::time::Duration::from_secs(refresh_secs)).await;
+                                if let Some(tm) = tm_check.upgrade() {
+                                    let _ = refresh_registration(
+                                        tm, dns_ref, regs_ref, local_addr, &registrar, &aor, &username, &password, expiry,
+                                    )
+                                    .await;
+                                }
+                            });
+                        }
                     } else if response.status_code == 401 && ctx.attempts < 2 {
                         ctx.attempts += 1;
                         let ctx_clone = ctx.clone();
@@ -851,7 +902,17 @@ impl UserAgent {
                 headers,
                 body,
             };
-            
+
+            // Track server-side dialog so the callee can also hangup/hold/resume/transfer
+            if let Ok(dialog) = Dialog::from_server_request(&req, &local_tag) {
+                let dialog_id = dialog.id.clone();
+                self.call_dialogs
+                    .lock()
+                    .await
+                    .insert(call_id.to_string(), dialog_id.clone());
+                self.dialogs.lock().await.insert(dialog_id, dialog);
+            }
+
             let _ = self.transaction_manager.send_response(&key, ok_resp).await;
         }
         Ok(())
@@ -995,8 +1056,19 @@ impl UserAgent {
             let opaque = auth_map.get("opaque").map(|s| s.as_str());
             let algorithm = auth_map.get("algorithm").map(|s| s.as_str());
 
-            let registrar_uri = parser::uri::sip_uri(ctx.registrar.as_bytes()).unwrap().1;
-            let dest_addr: SocketAddr = format!("{}:{}", registrar_uri.host, registrar_uri.port.unwrap_or(5060)).parse().unwrap();
+            let registrar_uri = match parser::uri::sip_uri(ctx.registrar.as_bytes()) {
+                Ok((_, u)) => u,
+                Err(_) => return,
+            };
+            let dest_addrs = match self
+                .dns_resolver
+                .resolve_sip_target(&registrar_uri.host, registrar_uri.port, registrar_uri.scheme.clone(), None)
+                .await
+            {
+                Ok(addrs) if !addrs.is_empty() => addrs,
+                _ => return,
+            };
+            let dest_addr = dest_addrs[0];
 
             let uri_str = ctx.registrar.clone(); 
             let digest = auth::calculate_digest(&ctx.username, &ctx.password, realm, nonce, "REGISTER", &uri_str);
@@ -1149,10 +1221,108 @@ fn extract_remote_rtp_info(sdp_bytes: &[u8]) -> Option<(SocketAddr, u8)> {
     Some((addr, pt))
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn refresh_registration(
+    transaction_manager: Arc<TransactionManager>,
+    dns_resolver: Arc<DnsResolver>,
+    registrations: Arc<Mutex<HashMap<String, RegistrationContext>>>,
+    local_addr: SocketAddr,
+    registrar: &str,
+    aor: &str,
+    username: &str,
+    password: &str,
+    expiry: u32,
+) -> Result<(), ParseError> {
+    let registrar_uri = parser::uri::sip_uri(registrar.as_bytes())
+        .map_err(|_| ParseError::MalformedMessage("Invalid registrar URI".into()))?
+        .1;
+    let aor_uri = parser::uri::sip_uri(aor.as_bytes())
+        .map_err(|_| ParseError::MalformedMessage("Invalid AoR URI".into()))?
+        .1;
+    let dest_addrs = dns_resolver
+        .resolve_sip_target(&registrar_uri.host, registrar_uri.port, registrar_uri.scheme.clone(), None)
+        .await
+        .map_err(ParseError::MalformedMessage)?;
+    let dest_addr = dest_addrs
+        .into_iter()
+        .next()
+        .ok_or_else(|| ParseError::MalformedMessage("No resolved registrar address".into()))?;
+
+    let call_id = format!("reg-{}", rand_id());
+    let local_tag = format!("tag-{}", rand_id());
+    let branch_id = format!("z9hG4bK-{}", rand_id());
+    let req = SipRequest {
+        method: Method::Register,
+        uri: registrar_uri,
+        version: SipVersion::two_dot_zero(),
+        headers: vec![
+            Header::Via(ViaHeader {
+                protocol: "SIP/2.0".to_string(),
+                transport: Transport::Udp,
+                host: local_addr.ip().to_string(),
+                port: Some(local_addr.port()),
+                branch: Some(branch_id.clone()),
+                parameters: vec![("branch".to_string(), Some(branch_id)), ("rport".to_string(), None)],
+            }),
+            Header::From(NameAddr {
+                display_name: None,
+                uri: aor_uri.clone(),
+                tag: Some(local_tag.clone()),
+                parameters: vec![("tag".to_string(), Some(local_tag))],
+            }),
+            Header::To(NameAddr {
+                display_name: None,
+                uri: aor_uri,
+                tag: None,
+                parameters: vec![],
+            }),
+            Header::CallId(call_id.clone()),
+            Header::CSeq(CSeqHeader { sequence: 1, method: Method::Register }),
+            Header::Contact(ContactValue::Addresses(vec![NameAddr {
+                display_name: None,
+                uri: SipUri {
+                    scheme: Scheme::Sip,
+                    user: Some(username.to_string()),
+                    password: None,
+                    host: local_addr.ip().to_string(),
+                    port: Some(local_addr.port()),
+                    parameters: vec![],
+                    headers: vec![],
+                },
+                tag: None,
+                parameters: vec![],
+            }])),
+            Header::MaxForwards(70),
+            Header::Other { name: "Expires".to_string(), value: expiry.to_string() },
+        ],
+        body: vec![],
+    };
+
+    let ctx = RegistrationContext {
+        registrar: registrar.to_string(),
+        aor: aor.to_string(),
+        username: username.to_string(),
+        password: password.to_string(),
+        expiry,
+        attempts: 1,
+        last_request: req.clone(),
+    };
+    registrations.lock().await.insert(call_id, ctx);
+    transaction_manager
+        .send_request(req, dest_addr)
+        .await
+        .map_err(|e| ParseError::MalformedMessage(e.to_string()))?;
+    Ok(())
+}
+
 fn rand_id() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
     use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(1000);
-    format!("{:x}", COUNTER.fetch_add(1, Ordering::Relaxed))
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+    format!("{:016x}", hasher.finish())
 }
 
 fn extract_tag(headers: &[Header], is_from: bool) -> Option<String> {

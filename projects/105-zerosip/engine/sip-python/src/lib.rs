@@ -285,6 +285,31 @@ impl PyUserAgent {
             .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
+    fn hold(&self, call_id: &str) -> PyResult<()> {
+        let ua = Arc::clone(&self.inner);
+        let call_id = call_id.to_string();
+        self.runtime
+            .block_on(async move { ua.hold_by_call_id(&call_id).await })
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    fn resume(&self, call_id: &str) -> PyResult<()> {
+        let ua = Arc::clone(&self.inner);
+        let call_id = call_id.to_string();
+        self.runtime
+            .block_on(async move { ua.resume_by_call_id(&call_id).await })
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    fn transfer(&self, call_id: &str, target_uri: &str) -> PyResult<()> {
+        let ua = Arc::clone(&self.inner);
+        let call_id = call_id.to_string();
+        let target_uri = target_uri.to_string();
+        self.runtime
+            .block_on(async move { ua.transfer_by_call_id(&call_id, &target_uri).await })
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
     fn send_audio_frame(&self, call_id: &str, payload: Vec<u8>, samples_count: u32) -> PyResult<()> {
         let ua = Arc::clone(&self.inner);
         let call_id = call_id.to_string();
