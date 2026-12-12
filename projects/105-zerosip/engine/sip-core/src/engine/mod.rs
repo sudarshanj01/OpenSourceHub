@@ -337,4 +337,24 @@ mod tests {
         assert_eq!(tapped.leg, RelayLeg::ALeg);
         assert_eq!(tapped.packet.sequence_number, 42);
     }
+
+    #[tokio::test]
+    async fn test_sip_engine_1000_concurrent_registrations() {
+        let (engine, _rx) = SipEngine::new();
+        let mut handles = Vec::with_capacity(1000);
+        for i in 0..1000u16 {
+            let eng = Arc::clone(&engine);
+            handles.push(tokio::spawn(async move {
+                let aor = format!("sip:user{}@zerosip.local", i);
+                let addr: SocketAddr = format!("10.0.0.{}:{}", (i % 250) + 1, 5000 + i)
+                    .parse()
+                    .unwrap();
+                eng.register_location(&aor, addr).await;
+                assert_eq!(eng.lookup_location(&aor).await, Some(addr));
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+    }
 }

@@ -105,6 +105,16 @@ pub fn encode_pcma_buffer(pcm_buf: &[i16]) -> Vec<u8> {
     pcm_buf.iter().map(|&s| pcm16_to_pcma(s)).collect()
 }
 
+/// Transcode an RTP audio payload between G.711 PCMU (PT 0) and G.711 PCMA (PT 8).
+/// Returns the input unchanged if `from_pt == to_pt` or the pair is unsupported.
+pub fn transcode_g711_payload(payload: &[u8], from_pt: u8, to_pt: u8) -> Vec<u8> {
+    match (from_pt, to_pt) {
+        (0, 8) => payload.iter().map(|&b| pcm16_to_pcma(pcmu_to_pcm16(b))).collect(),
+        (8, 0) => payload.iter().map(|&b| pcm16_to_pcmu(pcma_to_pcm16(b))).collect(),
+        _ => payload.to_vec(),
+    }
+}
+
 /// Resample 16-bit signed mono PCM audio between sample rates (e.g. 8000 <-> 16000 / 24000 / 48000 Hz)
 /// using linear interpolation for low-latency Voice AI streaming.
 pub fn resample_pcm16(samples: &[i16], from_rate: u32, to_rate: u32) -> Vec<i16> {
@@ -182,5 +192,21 @@ mod tests {
 
         let back_8k = resample_pcm16(&pcm_16k, 16000, 8000);
         assert_eq!(back_8k.len(), 160);
+    }
+
+    #[test]
+    fn test_transcode_pcmu_pcma_roundtrip() {
+        let pcm: Vec<i16> = vec![0, 500, 1500, -1500, 4000, -4000];
+        let pcmu = encode_pcmu_buffer(&pcm);
+        let pcma = transcode_g711_payload(&pcmu, 0, 8);
+        assert_eq!(pcma.len(), pcmu.len());
+        let back_pcmu = transcode_g711_payload(&pcma, 8, 0);
+        assert_eq!(back_pcmu.len(), pcmu.len());
+        let decoded = decode_pcmu_buffer(&back_pcmu);
+        for (orig, dec) in pcm.iter().zip(decoded.iter()) {
+            assert!((orig - dec).abs() < 512, "orig={} dec={}", orig, dec);
+        }
+        // Same PT returns unchanged
+        assert_eq!(transcode_g711_payload(&pcmu, 0, 0), pcmu);
     }
 }

@@ -588,6 +588,35 @@ impl UserAgent {
         self.media_sessions.lock().await.get(call_id).and_then(|m| m.remote_rtp_addr)
     }
 
+    /// Build an opt-in SDES SRTP (`RTP/SAVP`) SDP offer with a freshly generated `a=crypto:` line.
+    /// Returns `(sdp_bytes, local_srtp_context)` so callers who want encrypted media opt in explicitly.
+    pub async fn build_srtp_offer(
+        &self,
+        call_id: &str,
+        dest: SocketAddr,
+    ) -> Result<(Vec<u8>, crate::rtp::SrtpContext), ParseError> {
+        let media = self.allocate_media_session(call_id, None, 0).await?;
+        let adv_ip = self.advertised_ip_for(dest).await;
+        let port = media.rtp_session.local_addr.port();
+        let srtp_ctx = crate::rtp::SrtpContext::generate();
+        let crypto_line = srtp_ctx.to_sdes_attribute(1);
+        let sdp = format!(
+            "v=0\r\n\
+             o=- 12345 12346 IN IP4 {adv_ip}\r\n\
+             s=-\r\n\
+             c=IN IP4 {adv_ip}\r\n\
+             t=0 0\r\n\
+             m=audio {port} RTP/SAVP 0 8 101\r\n\
+             a=crypto:{crypto_line}\r\n\
+             a=rtpmap:0 PCMU/8000\r\n\
+             a=rtpmap:8 PCMA/8000\r\n\
+             a=rtpmap:101 telephone-event/8000\r\n\
+             a=fmtp:101 0-16\r\n\
+             a=sendrecv\r\n"
+        );
+        Ok((sdp.into_bytes(), srtp_ctx))
+    }
+
     /// Bind an RTP session for `call_id` and forward incoming RTP packets as `UserAgentEvent::AudioFrame`.
     async fn allocate_media_session(
         &self,
