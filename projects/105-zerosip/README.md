@@ -49,4 +49,4 @@ cargo test -p sip-core-2026 --test live_carrier -- --ignored --nocapture
 ZeroSIP is open source under **MIT OR Apache-2.0**.  
 Senior SIP/RTP engineers and contributors are welcome to take control or ownership of this project — please submit all changes via **Pull Request (PR)**.
 
-See [`docs/index.html`](docs/index.html) for full docs, [`agent.md`](agent.md) for project context, and [`.agents/decisions/`](.agents/decisions/) for all architectural decisions (`001`–`014`).
+See [`docs/index.html`](docs/index.html) for full docs, [`.agents/AGENTS.md`](.agents/AGENTS.md) for AI agent context, and [`.agents/decisions/`](.agents/decisions/) for all architectural decisions (`001`–`014`).

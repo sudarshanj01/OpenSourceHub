@@ -19,6 +19,5 @@ A pure-Rust, zero-C-compiler SIP, SDP, RTP, Voice AI, and scalable Proxy/Media e
 
 ## Key Files
 - [`../README.md`](../README.md) — Public index & quickstart
-- [`../agent.md`](../agent.md) — Full project manual & history
 - [`../docs/index.html`](../docs/index.html) — Interactive documentation portal
 - [`decisions/`](decisions/) — Architecture Decision Records (`001`–`014`)
