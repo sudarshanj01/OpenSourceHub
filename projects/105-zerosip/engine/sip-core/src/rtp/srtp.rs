@@ -99,7 +99,7 @@ impl SrtpContext {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(1);
 
-        let mut fill = |dst: &mut [u8]| {
+        let fill = |dst: &mut [u8]| {
             for chunk in dst.chunks_mut(8) {
                 let mut h = RandomState::new().build_hasher();
                 h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));

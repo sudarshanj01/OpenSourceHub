@@ -58,6 +58,63 @@ impl LocationStore for InMemoryLocationStore {
     }
 }
 
+/// Zero-dependency persistent file-backed `LocationStore` (survives process restarts).
+pub struct FileLocationStore {
+    path: std::path::PathBuf,
+    inner: InMemoryLocationStore,
+}
+
+impl FileLocationStore {
+    pub fn open(path: impl Into<std::path::PathBuf>) -> Result<Arc<Self>, std::io::Error> {
+        let path = path.into();
+        let map = HashMap::new();
+        let inner = InMemoryLocationStore { map: RwLock::new(map) };
+        if path.exists() {
+            let content = std::fs::read_to_string(&path)?;
+            if let Ok(mut guard) = inner.map.write() {
+                for line in content.lines() {
+                    if let Some((aor, addr_str)) = line.split_once('\t') {
+                        if let Ok(addr) = addr_str.parse::<SocketAddr>() {
+                            guard.insert(aor.to_string(), addr);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Arc::new(Self { path, inner }))
+    }
+
+    fn flush(&self) {
+        if let Ok(guard) = self.inner.map.read() {
+            let mut buf = String::new();
+            for (k, v) in guard.iter() {
+                buf.push_str(&format!("{}\t{}\n", k, v));
+            }
+            let _ = std::fs::write(&self.path, buf);
+        }
+    }
+}
+
+impl LocationStore for FileLocationStore {
+    fn set(&self, aor: &str, contact: SocketAddr) {
+        self.inner.set(aor, contact);
+        self.flush();
+    }
+
+    fn get(&self, aor: &str) -> Option<SocketAddr> {
+        self.inner.get(aor)
+    }
+
+    fn remove(&self, aor: &str) {
+        self.inner.remove(aor);
+        self.flush();
+    }
+
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
 /// Structured trace record for opt-in call/SIP observability.
 #[derive(Debug, Clone)]
 pub struct TraceEntry {

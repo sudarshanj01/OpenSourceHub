@@ -86,6 +86,38 @@ pub fn parse_allocate_response(data: &[u8], expected_tx_id: &[u8; 12]) -> Option
     })
 }
 
+/// Async TURN client opening a UDP socket and requesting a relay allocation (RFC 8656).
+pub async fn allocate_relay(
+    turn_server: SocketAddr,
+    timeout: std::time::Duration,
+) -> Result<(tokio::net::UdpSocket, TurnAllocation), std::io::Error> {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
+    let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u16(socket.local_addr()?.port());
+    let a = h1.finish().to_be_bytes();
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u32(std::process::id());
+    let b = h2.finish().to_be_bytes();
+    let mut tx_id = [0u8; 12];
+    tx_id[0..8].copy_from_slice(&a);
+    tx_id[8..12].copy_from_slice(&b[0..4]);
+
+    let req = build_allocate_request(tx_id);
+    socket.send_to(&req, turn_server).await?;
+
+    let mut buf = [0u8; 512];
+    let (n, _) = tokio::time::timeout(timeout, socket.recv_from(&mut buf))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "TURN allocate timed out"))??;
+
+    let alloc = parse_allocate_response(&buf[..n], &tx_id)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid TURN response"))?;
+    Ok((socket, alloc))
+}
+
 fn parse_xor_ipv4(val: &[u8]) -> Option<SocketAddr> {
     if val.len() < 8 || val[1] != 0x01 {
         return None;

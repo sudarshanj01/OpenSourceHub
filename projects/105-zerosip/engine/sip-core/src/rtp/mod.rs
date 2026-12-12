@@ -10,6 +10,9 @@ pub mod rtcp;
 pub mod dtmf;
 pub mod srtp;
 pub mod dsp;
+pub mod g722;
+pub mod video;
+pub mod dtls;
 
 pub use packet::RtpPacket;
 pub use session::RtpSession;

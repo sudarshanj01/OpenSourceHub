@@ -189,6 +189,28 @@ impl IceAgent {
         }
         s
     }
+
+    /// Run real active STUN Binding connectivity checks against `remote_candidates`
+    /// sorted by descending priority, returning the first reachable candidate.
+    pub async fn check_connectivity(
+        &self,
+        socket: &tokio::net::UdpSocket,
+        remote_candidates: &[IceCandidate],
+        per_check_timeout: std::time::Duration,
+    ) -> Option<IceCandidate> {
+        let mut sorted = remote_candidates.to_vec();
+        sorted.sort_by(|a, b| b.priority.cmp(&a.priority));
+
+        for cand in sorted {
+            if crate::transport::stun::discover_mapped_addr(socket, cand.addr, per_check_timeout)
+                .await
+                .is_ok()
+            {
+                return Some(cand);
+            }
+        }
+        None
+    }
 }
 
 #[cfg(test)]
@@ -217,5 +239,61 @@ mod tests {
         assert_eq!(parsed.kind, IceCandidateKind::ServerReflexive);
         assert_eq!(parsed.addr, pub_addr);
         assert_eq!(parsed.rel_addr, Some(base));
+    }
+
+    #[tokio::test]
+    async fn test_ice_active_connectivity_check_selects_reachable_candidate() {
+        // Fake STUN responder representing a reachable remote candidate
+        let stun_server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let reachable_addr = stun_server.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 128];
+            if let Ok((_, peer)) = stun_server.recv_from(&mut buf).await {
+                let mut resp = Vec::with_capacity(32);
+                resp.extend_from_slice(&0x0101u16.to_be_bytes());
+                resp.extend_from_slice(&12u16.to_be_bytes());
+                resp.extend_from_slice(&0x2112_A442u32.to_be_bytes());
+                resp.extend_from_slice(&buf[8..20]);
+                resp.extend_from_slice(&0x0020u16.to_be_bytes());
+                resp.extend_from_slice(&8u16.to_be_bytes());
+                resp.push(0);
+                resp.push(1);
+                resp.extend_from_slice(&(peer.port() ^ 0x2112u16).to_be_bytes());
+                if let std::net::IpAddr::V4(v4) = peer.ip() {
+                    let c = 0x2112_A442u32.to_be_bytes();
+                    for i in 0..4 {
+                        resp.push(v4.octets()[i] ^ c[i]);
+                    }
+                }
+                let _ = stun_server.send_to(&resp, peer).await;
+            }
+        });
+
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let agent = IceAgent::new("u", "p");
+        let unreachable = IceCandidate {
+            foundation: "1".into(),
+            component: 1,
+            transport: "udp".into(),
+            priority: IceCandidate::compute_priority(IceCandidateKind::Host, 65535, 1),
+            addr: "127.0.0.1:1".parse().unwrap(),
+            kind: IceCandidateKind::Host,
+            rel_addr: None,
+        };
+        let reachable = IceCandidate {
+            foundation: "2".into(),
+            component: 1,
+            transport: "udp".into(),
+            priority: IceCandidate::compute_priority(IceCandidateKind::ServerReflexive, 65535, 1),
+            addr: reachable_addr,
+            kind: IceCandidateKind::ServerReflexive,
+            rel_addr: None,
+        };
+
+        let chosen = agent
+            .check_connectivity(&client, &[unreachable, reachable], std::time::Duration::from_millis(200))
+            .await
+            .unwrap();
+        assert_eq!(chosen.addr, reachable_addr);
     }
 }
