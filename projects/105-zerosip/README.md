@@ -2,7 +2,7 @@
 
 Pure-Rust, zero-C-compiler SIP, SDP, RTP, Voice AI, and scalable Proxy/Media engine with prebuilt bindings for **Node.js**, **Python**, **Go**, and **C FFI (Java, C, C++, Zig, Ruby, C#)**.
 
-📖 **[Open the Full Interactive Documentation (`docs/index.html`)](docs/index.html)** *(offline-ready, searchable, copy-paste examples for every feature & opt-in toggle)*
+📖 **[Open the Live Interactive Documentation](https://sudarshanj01.github.io/OpenSourceHub/)** *(fallback instant preview: [htmlpreview](https://htmlpreview.github.io/?https://github.com/sudarshanj01/OpenSourceHub/blob/main/projects/105-zerosip/docs/index.html) · source: [`docs/index.html`](docs/index.html))*
 
 ---
 
