@@ -1,198 +1,52 @@
-# ZeroSIP — Pure-Rust SIP, RTP & Scalable Media Engine
+# ZeroSIP
 
-> A zero-C-compiler, memory-safe SIP, SDP, RTP, and Proxy/Media engine written in Rust (`tokio`), with native bindings for **Node.js (`napi-rs`)**, **Python (`PyO3`)**, **Go (`cgo`)**, and **C FFI**.  
-> Designed to replace **PJSIP / PJSUA** and eliminate the **Kamailio + RTPEngine** operational split for both real-time Voice AI pipelines and high-concurrency VoIP infrastructure.
+Pure-Rust, zero-C-compiler SIP, SDP, RTP, Voice AI, and scalable Proxy/Media engine with prebuilt bindings for **Node.js**, **Python**, **Go**, and **C FFI (Java, C, C++, Zig, Ruby, C#)**.
 
----
-
-## 🤝 Open Source & Open Ownership (Maintainers Welcome)
-
-**ZeroSIP is 100% open source and open for community stewardship.**  
-If you are a senior engineer, VoIP/telecom architect, or contributor who deeply understands SIP, RTP, NAT traversal, or media engines:
-
-- **You can take control—and even take ownership—of this project.**
-- It is completely open to any kind of changes, refactors, feature additions, or architectural improvements.
-- **Always make a Pull Request (PR)** with clear descriptions and tests so every change can be reviewed cleanly.
+📖 **[Open the Full Interactive Documentation (`docs/index.html`)](docs/index.html)** *(offline-ready, searchable, copy-paste examples for every feature & opt-in toggle)*
 
 ---
 
-## 📦 Install / Distribution
+## Install
 
-| Language | Package / Source | Install |
+| Language | Install | Link |
 | :--- | :--- | :--- |
-| **Node.js / TS** | [npmjs.com/package/zerosip](https://www.npmjs.com/package/zerosip) | `npm install zerosip` |
-| **Python** | [pypi.org/project/zerosip](https://pypi.org/project/zerosip/) | `pip install zerosip` |
-| **Go** | [`engine/sip-go`](engine/sip-go/README.md) | `go get github.com/sudarshanj01/OpenSourceHub/projects/105-zerosip/engine/sip-go@v0.2.2` |
-| **Java / C / C++ / Zig** | [`engine/sip-ffi`](engine/sip-ffi/README.md) | Download `libsip_ffi.{so,dylib,dll}` + `sip_ffi.h` from [GitHub Releases](https://github.com/sudarshanj01/OpenSourceHub/releases) |
+| **Node.js / TS** | `npm install zerosip` | [npmjs.com/package/zerosip](https://www.npmjs.com/package/zerosip) |
+| **Python** | `pip install zerosip` | [pypi.org/project/zerosip](https://pypi.org/project/zerosip/) |
+| **Go** | `go get github.com/sudarshanj01/OpenSourceHub/projects/105-zerosip/engine/sip-go@v0.2.3` | [`engine/sip-go/README.md`](engine/sip-go/README.md) |
+| **Java / C / C++ / Zig** | Download `libsip_ffi.{so,dylib,dll}` + `sip_ffi.h` | [GitHub Releases](https://github.com/sudarshanj01/OpenSourceHub/releases) · [`engine/sip-ffi/README.md`](engine/sip-ffi/README.md) |
 
 ---
 
-## 🚀 Usage Examples
+## Core Principle: Strictly Opt-In
 
-### Python (`pip install zerosip`)
-```python
-import sip_python as sip
+Simple callers only touch `UserAgent` (5 lines of code). Every advanced feature is opt-in:
 
-ua = sip.UserAgent("127.0.0.1:0")
-print("Listening on:", ua.local_addr)
-
-# Optional: register with a SIP trunk (auto-refreshes at ~80% of expiry)
-# ua.register("sip:sip.provider.com", "sip:alice@sip.provider.com", "alice", "secret", 300)
-
-# Place a call (auto-binds RTP socket + generates SDP offer)
-call_key = ua.make_call("sip:bob@127.0.0.1:5060", None)
-print("Placed call:", call_key)
-
-while True:
-    event = ua.poll_event(100)
-    if not event:
-        continue
-
-    if event["type"] == "IncomingCall":
-        ua.answer(event["call_id"], None)
-    elif event["type"] == "CallAnswered":
-        ua.send_audio_frame(event["call_id"], bytes([0x7F] * 160), 160)
-        ua.send_dtmf(event["call_id"], "5", 160)
-        # ua.hold(event["call_id"]) / ua.resume(...) / ua.transfer(..., "sip:carol@...")
-        # ua.hangup(event["call_id"])
-    elif event["type"] == "AudioFrame":
-        print(f"Received {len(event['payload'])} bytes (PT={event['payload_type']})")
-    elif event["type"] in ("CallHungUp", "CallFailed"):
-        print("Call ended:", event)
-        break
-```
-
-### Node.js / TypeScript (`npm install zerosip`)
-```js
-const sip = require('zerosip');
-
-const ua = new sip.NodeUserAgent('127.0.0.1:0');
-console.log('Listening on:', ua.localAddr);
-
-const callKey = ua.makeCall('sip:bob@127.0.0.1:5060', null);
-console.log('Placed call:', callKey);
-
-const timer = setInterval(() => {
-  const event = ua.pollEvent();
-  if (!event) return;
-
-  if (event.type === 'IncomingCall') {
-    ua.answer(event.callId, null);
-  } else if (event.type === 'CallAnswered') {
-    ua.sendAudioFrame(event.callId, Buffer.alloc(160, 0x7f), 160);
-    ua.sendDtmf(event.callId, '5', 160);
-    // ua.hold(event.callId) / ua.resume(event.callId) / ua.transfer(event.callId, 'sip:carol@...')
-    setTimeout(() => ua.hangup(event.callId), 2000);
-  } else if (event.type === 'AudioFrame') {
-    console.log(`Received ${event.payload.length} bytes (PT=${event.payloadType})`);
-  } else if (event.type === 'CallHungUp' || event.type === 'CallFailed') {
-    console.log('Call ended:', event);
-    clearInterval(timer);
-  }
-}, 10);
-```
-
-### Go (`go get`)
-First download `libsip_ffi.so` / `.dylib` / `.dll` from [GitHub Releases](https://github.com/sudarshanj01/OpenSourceHub/releases) into `/usr/local/lib` (or pass `CGO_LDFLAGS="-L/path/to/lib"`), then:
-```bash
-go get github.com/sudarshanj01/OpenSourceHub/projects/105-zerosip/engine/sip-go@v0.2.2
-```
-```go
-package main
-
-import (
-	"fmt"
-	"log"
-	"time"
-
-	sip "github.com/sudarshanj01/OpenSourceHub/projects/105-zerosip/engine/sip-go"
-)
-
-func main() {
-	ua, err := sip.NewUserAgent("127.0.0.1:0")
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer ua.Close()
-
-	key, err := ua.MakeCall("sip:bob@127.0.0.1:5060", "")
-	if err != nil {
-		log.Fatal(err)
-	}
-	fmt.Println("Placed call:", key)
-
-	for i := 0; i < 200; i++ {
-		if ev := ua.PollEvent(); ev != "" {
-			fmt.Println("Event:", ev)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-```
-
-### Java (via JNA + `sip-ffi`)
-Download `libsip_ffi.so` / `.dylib` / `.dll` from [GitHub Releases](https://github.com/sudarshanj01/OpenSourceHub/releases), add `net.java.dev.jna:jna:5.14.0`, and run:
-```java
-import com.sun.jna.*;
-
-public class Demo {
-    public interface ZeroSip extends Library {
-        ZeroSip INSTANCE = Native.load("sip_ffi", ZeroSip.class);
-
-        Pointer sip_ua_new(String bindAddr);
-        void sip_ua_free(Pointer ua);
-        Pointer sip_ua_make_call(Pointer ua, String targetUri, String sdpPayload);
-        int sip_ua_answer(Pointer ua, String callId, String sdpPayload);
-        int sip_ua_hangup(Pointer ua, String callId);
-        int sip_ua_send_audio_frame(Pointer ua, String callId, byte[] payload, long len, int samplesCount);
-        int sip_ua_send_dtmf(Pointer ua, String callId, byte digit, int durationMs);
-        Pointer sip_ua_poll_event(Pointer ua);
-        void sip_string_free(Pointer s);
-    }
-
-    public static void main(String[] args) throws Exception {
-        Pointer ua = ZeroSip.INSTANCE.sip_ua_new("127.0.0.1:0");
-        Pointer key = ZeroSip.INSTANCE.sip_ua_make_call(ua, "sip:bob@127.0.0.1:5060", null);
-        if (key != null) {
-            System.out.println("Placed call: " + key.getString(0));
-            ZeroSip.INSTANCE.sip_string_free(key);
-        }
-
-        for (int i = 0; i < 100; i++) {
-            Pointer ev = ZeroSip.INSTANCE.sip_ua_poll_event(ua);
-            if (ev != null) {
-                System.out.println("Event: " + ev.getString(0));
-                ZeroSip.INSTANCE.sip_string_free(ev);
-            }
-            Thread.sleep(10);
-        }
-        ZeroSip.INSTANCE.sip_ua_free(ua);
-    }
-}
-```
+- **Default:** SIP calling (`INVITE`, `re-INVITE`, `ACK`, `BYE`, `CANCEL`, `REFER`, `REGISTER` auto-refresh), symmetric dialogs (`Record-Route` → `Route`), in-dialog TCP/TLS `Via`, Digest `qop="auth"`, `OPTIONS`/`UPDATE`/`PRACK`/`SUBSCRIBE`/`NOTIFY`, `PCMU`/`PCMA`, `8 ↔ 16/24/48 kHz` resampling, RFC 4733 DTMF.
+- **Opt-In:** `STUN` + outbound IP, `ICE` connectivity checks, async `TURN` allocate, pure-Rust `SRTP` (RFC 3711) & `DTLS-SRTP` key export, `G.722` wideband codec, `JitterBuffer` + PLC, `VadDetector`, `NoiseSuppressor`, NLMS `EchoCanceller` (AEC), `mix_pcm16_frames`, `VP8`/`H.264` video RTP, `SIP MESSAGE`, attended `REFER` (`Replaces`), `AsyncUserAgent` / `zerosip_async.py`.
+- **Opt-In Scale Layer:** Multi-IP `SipEngine`, symmetric `MediaRelay` + Voice AI audio tap, `TrunkDispatcher`, per-IP `RateLimiter`, `EngineMetrics` (Prometheus), `LocationStore` trait + `FileLocationStore`, `CallTraceBuffer`.
 
 ---
 
-## ✨ What’s Inside
-
-- **`engine/sip-core/`**: Pure-Rust SIP parser/serializer (`nom`), RFC 3261 transactions & dialogs, UDP/TCP/TLS (`tokio-rustls`), DNS SRV (`hickory-resolver`), STUN (`XOR-MAPPED-ADDRESS`), Digest auth (`401`/`407`), SDP negotiation, `RtpSession` wired into `UserAgent` (`AudioFrame`, `send_audio_frame`, `send_pcm_audio`, `send_dtmf`, `cancel`, `hangup`, `hold`, `resume`, `transfer`), `PCMU`/`PCMA` codecs, PCM resampler (`8kHz <-> 16kHz/24kHz/48kHz`), and multi-IP `SipEngine` + `MediaRelaySession` (with live Voice AI audio tap).
-- **`engine/sip-node/`**: Node.js / TypeScript native addon (`napi-rs`).
-- **`engine/sip-python/`**: Python native extension (`PyO3` + `maturin`).
-- **`engine/sip-ffi/` & `engine/sip-go/`**: C ABI shared library and Go `cgo` wrapper.
-
----
-
-## ⚡ Quickstart (Run Tests)
+## Verify & Test
 
 ```bash
 cd engine
-cargo test --workspace
-```
+cargo test --workspace   # 148 tests passed, 0 warnings, 0 errors
 
-See [`agent.md`](agent.md) for the full architecture audit and v1.0 roadmap.
+# Optional live carrier test (Asterisk / FreePBX / Twilio / Telnyx):
+ZEROSIP_CARRIER_URI=sip:sip.provider.com \
+ZEROSIP_AOR=sip:alice@sip.provider.com \
+ZEROSIP_CARRIER_USER=alice \
+ZEROSIP_CARRIER_PASS=secret \
+ZEROSIP_TARGET_URI=sip:echo@sip.provider.com \
+cargo test -p sip-core-2026 --test live_carrier -- --ignored --nocapture
+```
 
 ---
 
-## 📜 License
+## Open Source & Contributions
 
-Released under the [MIT](../../LICENSE) / Apache-2.0 open-source licenses.
+ZeroSIP is open source under **MIT OR Apache-2.0**.  
+Senior SIP/RTP engineers and contributors are welcome to take control or ownership of this project — please submit all changes via **Pull Request (PR)**.
+
+See [`docs/index.html`](docs/index.html) for full docs, [`agent.md`](agent.md) for project context, and [`agent/decisions/`](agent/decisions/) for all architectural decisions (`001`–`014`).
