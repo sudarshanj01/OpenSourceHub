@@ -124,3 +124,48 @@ projects/105-zerosip/
     ├── sip-ffi/          # C ABI shared library
     └── sip-go/           # Go cgo wrapper
 ```
+
+---
+
+## 🧭 7. Architecture, Security & Release Decisions Log (Dec 2026)
+
+### Published Packages & Live Channels (`v0.2.3`)
+- **npm:** `https://www.npmjs.com/package/zerosip` (`npm install zerosip`) — ships prebuilt `linux-x64-gnu`, `darwin-arm64`, and `win32-x64-msvc` `.node` addons + `index.d.ts`.
+- **PyPI:** `https://pypi.org/project/zerosip/` (`pip install zerosip`) — ships prebuilt wheels for Linux, macOS, and Windows.
+- **Go:** `go get github.com/sudarshanj01/OpenSourceHub/projects/105-zerosip/engine/sip-go@v0.2.3` (monorepo tag `projects/105-zerosip/engine/sip-go/v0.2.x`).
+- **C FFI / Java / C++ / Zig / Ruby / C#:** Prebuilt `libsip_ffi.so`, `libsip_ffi.dylib`, `sip_ffi.dll`, and `sip_ffi.h` attached automatically to GitHub Releases.
+
+### Key Engineering & CI/CD Decisions (Why We Did It This Way)
+1. **Tokenless OIDC Trusted Publishing for Both PyPI & npm:**
+   - GitHub/npm deprecated 2FA-bypass classic tokens in July 2026.
+   - [`.github/workflows/zerosip-release.yml`](../../.github/workflows/zerosip-release.yml) lives at the **repo root** (required by GitHub Actions), uses `id-token: write`, Node `24`, `npm publish --provenance --access public`, and `pypa/gh-action-pypi-publish@release/v1`.
+2. **Prebuilt Binaries Per OS:**
+   - Even though users install via npm/PyPI/Go, `sip-core` compiles to native Rust machine code (`ELF` / `Mach-O` / `PE`). GitHub Actions builds Ubuntu, macOS (`macos-latest`, since `macos-14` was retired), and Windows automatically so end users need **zero compilers**.
+3. **Why `sip-python/pyproject.toml` uses `readme = "../README.md"`:**
+   - `maturin` rejects README paths outside the Cargo workspace root (`projects/105-zerosip/engine`).
+4. **Why `sip_ffi.h` is bundled inside `sip-go/`:**
+   - `go get` only downloads the module directory (`sip-go/`), not sibling folders (`../sip-ffi/`). Keep `sip-go/sip_ffi.h` synced with `sip-ffi/sip_ffi.h` whenever the C ABI changes.
+5. **Pure-Rust, Zero-C-Compiler Principle:**
+   - `PCMA` and `8 kHz ↔ 16/24/48 kHz` resampling are implemented in pure Rust; `Opus` must remain optional or pure-Rust so installs never require `libopus` / `gcc` / `cmake`.
+6. **Open Ownership:**
+   - Per [`README.md`](README.md), ZeroSIP is open for senior SIP/RTP engineers to take control or ownership via Pull Requests (PRs).
+
+### Critical Bugs Caught & Fixed (with Root Causes)
+- **`ViaHeader::to_wire_string()` dropped `self.branch`** ([`serialize.rs`](engine/sip-core/src/types/serialize.rs)): In-dialog `ACK`/`BYE`/`re-INVITE`/`REFER` went out without `;branch=...` and were silently dropped by peers. Fixed to emit `;branch=<val>` whenever absent from `parameters`.
+- **`UserAgent::answer()` kept caller's `Contact:` header** ([`ua.rs`](engine/sip-core/src/agent/ua.rs)): `200 OK` contained caller's `Contact` before callee's own, causing the caller to send `BYE` to itself. Fixed by stripping incoming `Contact`/`Content-Type`/`Content-Length` before appending callee headers.
+- **`hangup()` swallowed send errors** ([`ua.rs`](engine/sip-core/src/agent/ua.rs)): Changed `let _ = send_request(...)` to propagate errors.
+- **`sip-ffi` C-ABI safety & JSON injection** ([`sip-ffi/src/lib.rs`](engine/sip-ffi/src/lib.rs)): Replaced `CString::new().unwrap()` UB with NUL-sanitized `match` and added `escape_json()` for all SIP header values in `sip_ua_poll_event()`.
+- **`TransactionManager::send_request()` panic** ([`manager.rs`](engine/sip-core/src/transaction/manager.rs)): Now returns `Err(InvalidInput)` when an outgoing request lacks a `Via` branch.
+- **Python stub mismatch** ([`sip_python.pyi`](engine/sip-python/sip_python.pyi)): Aligned `codecs`, `address`, and `direction` as `@property` getters matching `sip-python/src/lib.rs`.
+- **Predictable IDs**: Replaced sequential `rand_id()` and hardcoded STUN `tx_id` with OS-seeded `RandomState` entropy.
+
+### Verified Live Test Evidence
+- **`npm install zerosip`** tested in `/home/savera/Downloads/zerosip-npm-test`: installed in 3s, 0 vulnerabilities, 3 OS binaries bundled.
+- **Local E2E call**: `IncomingCall` → `CallAnswered` → `sendAudioFrame` (`PCMU`) → `sendPcmAudio` (`16 kHz → 8 kHz`) → `sendDtmf` (`5`, PT `101`) → `hangup` → `CallHungUp` verified (`test_user_agent_real_audio_call`).
+- **Real internet call (`sip:music@iptel.org`, zero credentials)**: Reached `CallAnswered` (`200 OK`). RTP audio did not arrive yet because binding `0.0.0.0:0` behind home NAT put `0.0.0.0` in the SDP instead of a STUN-discovered public IP.
+
+### Next Priorities for `v1.0`
+1. Wire STUN-discovered public IP + outbound local IP detection into SDP `c=` line (fixes `0.0.0.0` on live internet calls like `sip:music@iptel.org`).
+2. Add `SRTP` / `DTLS-SRTP` media encryption for carrier trunks & WebRTC.
+3. Add non-blocking JS `Promise` / Python `asyncio` wrappers on top of `sip-node` / `sip-python`.
+4. Optional pure-Rust `Opus` codec & 1,000+ concurrent call load test.
